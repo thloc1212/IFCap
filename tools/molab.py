@@ -21,24 +21,10 @@ RUNS = HOME / "runs"
 CPUL_BASE = {"run": "repro-02", "epoch": 17,
              "sha256": "c795c5163c393325a3575f3c4e5f9d3530c2525888ec3c7a7bc5fb80d70a7931"}
 JOINT_EPOCHS = 10
-TEACHER = {"run": "cpul-01", "epoch": 4,
-           "best": "4bfb240bf49397b5d1886961886771a0db59af8a9276458a652aaa042c205d30",
-           "manifest": "2ba8f71cc79a1fe77409e48cf4e616942e1118fc10995ae664fd9ddde8134592"}
-
-
-def teacher_parts(directory, smoke):
-    manifest = json.loads(fetch(directory, "labels.json", TEACHER["manifest"]).read_bytes())
-    for name, checksum in manifest["parts"].items():
-        print("Checking CPUL teacher cache:", name, flush=True)
-        yield fetch(directory, name, checksum)
-        if smoke:
-            return
 
 
 def joint_flags():
-    teacher = RUNS / "flickr30k" / TEACHER["run"]
-    fetch(teacher, "best.pt", TEACHER["best"])
-    return ["--device", DEVICE, "--base", str(frozen_base()), "--teacher", str(teacher),
+    return ["--device", DEVICE, "--base", str(frozen_base()), "--teacher_batch", "32",
             "--language_model", str(MODELS / "gpt2"), "--bs", str(BATCH_SIZE["flickr30k"]),
             "--epochs", str(JOINT_EPOCHS), "--gpt_lr", "2e-6", "--mapping_lr", "1e-5",
             "--utility_lr", "1e-4", "--aux_weight", "0.01"]
@@ -205,9 +191,9 @@ def train(ds, run, resume, cpul=False, joint=False):
     if joint:
         flags = joint_flags()
         schedule = "5% warmup + cosine"
-        config["joint"] = {"base": CPUL_BASE, "teacher": TEACHER, "epochs": epochs}
+        config["joint"] = {"base": CPUL_BASE, "utility_init": "random", "teacher": "frozen Stage 1 online", "epochs": epochs}
         script = "joint_train.py"
-        print("Joint student: repro-02 + cpul-01. Train GPT-2, mapping and utility together.", flush=True)
+        print("Stage 2: repro-02 + freshly initialized utility predictor. Train GPT-2, mapping and utility together.", flush=True)
     elif cpul:
         flags = cpul_flags()
         schedule = "CPUL cosine LR"
@@ -394,15 +380,6 @@ def compare_flickr(run):
             report["repro_02_test_x100"] = scores
             report["delta_vs_repro_02"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
             print("CPUL difference vs repro-02:", report["delta_vs_repro_02"])
-            if joint:
-                teacher = RUNS / "flickr30k" / TEACHER["run"]
-                prior = json.loads(fetch(teacher, "comparison.json").read_bytes())
-                if prior["best_epoch"] != TEACHER["epoch"]:
-                    raise ValueError("CPUL reference epoch changed")
-                scores = prior["test"][str(TEACHER["epoch"])]["scores_x100"]
-                report["cpul_01_test_x100"] = scores
-                report["delta_vs_cpul_01"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
-                print("Joint difference vs cpul-01:", report["delta_vs_cpul_01"])
         print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
     write_json(run / "comparison.json", report)
     push(run, "comparison.json")
@@ -480,7 +457,7 @@ def main():
     args = parser.parse_args()
     cmd, ds = args.command, args.dataset
     if args.joint and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
-                       or args.run_id in (CPUL_BASE["run"], TEACHER["run"])):
+                       or args.run_id in (CPUL_BASE["run"], "cpul-01", "cpul-joint-01")):
         parser.error("Use --joint with a new Flickr30k training run ID.")
     if args.cpul and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                       or args.run_id == CPUL_BASE["run"]):

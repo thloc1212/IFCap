@@ -117,14 +117,15 @@ class AllTests(unittest.TestCase):
         self.assertEqual(terminal.getvalue(), log.getvalue())
 
     def test_joint_auto_resume_and_done(self):
-        self.run_dir = self.run_dir.with_name("cpul-joint-01")
+        self.run_dir = self.run_dir.with_name("cpul-2stage-01")
         calls = []
 
         def worker(script, flags, output):
             self.assertEqual(script, "joint_train.py")
             self.assertEqual(flags[flags.index("--epochs")+1], "10")
             self.assertEqual(flags[flags.index("--bs")+1], "256")
-            self.assertIn("--teacher", flags)
+            self.assertNotIn("--teacher", flags)
+            self.assertIn("--teacher_batch", flags)
             calls.append(flags)
             if "--smoke" in flags:
                 return
@@ -140,7 +141,7 @@ class AllTests(unittest.TestCase):
                 return run / name
             return original(run, name, *args)
 
-        with patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", "cpul-joint-01", "--joint"]), \
+        with patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", "cpul-2stage-01", "--joint"]), \
                 patch.object(molab, "revision", return_value="fake"), patch.dict(os.environ), \
                 patch.object(molab, "fetch", side_effect=local), \
                 patch.object(molab, "setup_data"), patch.object(molab, "execute", side_effect=worker), \
@@ -156,9 +157,20 @@ class AllTests(unittest.TestCase):
             compare.assert_called_once_with(self.run_dir)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses Linux file locks")
+    def test_joint_refuses_old_worker(self):
+        from launch import acquire, check_previous
+        lock = self.base / "logs/flickr30k/cpul-joint-01.lock"
+        lock.parent.mkdir(parents=True)
+        with lock.open("w") as handle:
+            self.assertTrue(acquire(handle))
+            with self.assertRaisesRegex(SystemExit, "still holds"):
+                check_previous(self.base)
+        check_previous(self.base)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses Linux file locks")
     def test_viewer_can_reattach(self):
         self.check_reattach("cpul-01", "--cpul")
-        self.check_reattach("cpul-joint-01", "--joint")
+        self.check_reattach("cpul-2stage-01", "--joint")
 
     def check_reattach(self, run_id, mode):
         import shutil

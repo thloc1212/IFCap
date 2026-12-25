@@ -69,6 +69,26 @@ def follow(command, log, *, tail_only=False):
             viewer.wait()
 
 
+def check_previous(home):
+    """Do not overlap a detached three-stage worker in this Linux session."""
+    old = "cpul-joint-01"
+    lock = home / "logs" / "flickr30k" / (old + ".lock")
+    if lock.exists():
+        with lock.open("r") as handle:
+            if not acquire(handle):
+                raise SystemExit(f"{old} still holds its lock. New job not started.")
+    # A worker's child might outlive the process holding the lock.
+    run = str(home / "runs" / "flickr30k" / old).encode()
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            args = path.read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(a == run or a.startswith(run + b"/") for a in args):
+            raise SystemExit(f"{old} still has a process (PID {path.parent.name}). New job not started.")
+    print(f"{old}: no active worker detected in this session.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset", choices=("flickr30k", "coco"))
@@ -85,6 +105,8 @@ def main():
     if args.cpul:
         command.append("--cpul")
     if args.joint:
+        if not args.tail_only:
+            check_previous(Path(os.environ["IFCAP_HOME"]))
         command.append("--joint")
     try:
         return follow(command, log, tail_only=args.tail_only)

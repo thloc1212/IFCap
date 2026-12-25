@@ -3,7 +3,8 @@ import argparse
 import math
 import os
 import pickle
-from pathlib import Path
+import random
+from copy import deepcopy
 
 import clip
 import torch
@@ -11,23 +12,25 @@ import torch.nn.functional as F
 from transformers import AutoTokenizer
 
 from ClipCap import ClipCaptionModel
-from cpul import K, TRAIN, candidates, encode_names, objective
+from cpul import K, TRAIN, candidates, counterfactual, encode_names, objective
 from joint import Vocabulary, attach, caption_loss, mixed_inputs, retrieve, unique_rows
 from training_state import restore_epoch, save_epoch
 from utils import noise_injection
 
 
-def replay(directory, smoke):
-    """An independent rehearsal stream of frozen (feature, U, I) rows from CPUL-01."""
-    import molab
-
-    parts = []
-    for path in molab.teacher_parts(Path(directory), smoke):
-        x, y = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        if x.shape != (len(y), 1798) or y.shape != (len(x), 2):
-            raise ValueError("Unexpected teacher tensors")
-        parts.append((x, y))
-    return tuple(torch.cat(group) for group in zip(*parts))
+@torch.no_grad()
+def online_targets(teacher, tokenizer, model, vocab, q, retrieved, groups, anchors, target, limit):
+    # A random subset of this shuffled caption batch, using the exact same
+    # noisy queries, top-five soft evidence and seven-caption noun support.
+    ids = [j for j, group in enumerate(groups) if group][:limit]
+    if not ids:
+        return None
+    chosen = [random.choice(groups[j][:2] if random.random() < .5 else groups[j])
+              for j in ids]
+    context = [[n for n in anchors[j] if n != item.name] for j, item in zip(ids, chosen)]
+    vectors = model.noun_vectors[[vocab.index[item.name] for item in chosen]]
+    return counterfactual(teacher, tokenizer, q[ids], retrieved[ids], chosen, context,
+                          [torch.tensor(target[j]) for j in ids], vectors)
 
 
 def build_optimizer(model, args, steps):
@@ -63,6 +66,7 @@ def check_gradients(loss, model):
 
 
 def train(args):
+    random.seed(30)
     torch.manual_seed(30)
     device = torch.device(args.device)
     cuda = device.type == "cuda"
@@ -95,14 +99,11 @@ def train(args):
         vectors = encode_names(vocab.names, encoder.eval(), device).cpu()
         del encoder
     model = ClipCaptionModel(args, gpt_type=args.language_model, soft_prompt_first=True, k=K)
-    if not args.resume_state:
-        model.load_state_dict(torch.load(args.base, weights_only=True, mmap=True, map_location="cpu"))
-    attach(model, vectors)
-    if not args.resume_state:
-        model.utility.load_state_dict(torch.load(Path(args.teacher) / "best.pt",
-                                                 map_location="cpu", weights_only=True))
+    model.load_state_dict(torch.load(args.base, weights_only=True, mmap=True, map_location="cpu"))
+    teacher = deepcopy(model).requires_grad_(False).to(device).eval()
+    attach(model, vectors)  # Fresh MLP. Resume restores only the student and its optimizer.
     model.to(device).train()
-    tx, ty = (v.to(device) for v in replay(args.teacher, args.smoke))
+    print(f"Frozen Stage 1 teacher, online supervision for up to {args.teacher_batch} examples per batch")
     batches = math.ceil(len(captions) / args.bs)
     opt, sched = build_optimizer(model, args, args.epochs * batches)
     scaler = torch.amp.GradScaler("cuda", enabled=False)
@@ -112,8 +113,6 @@ def train(args):
     for epoch in range(start + 1, args.epochs + 1):
         totals = torch.zeros(3, device=device)
         order = torch.randperm(len(captions), device=device)
-        # Teacher examples and caption examples need not have matching indices.
-        teacher_order = torch.randint(len(tx), (len(captions),), device=device)
         for i, ids in enumerate(order.split(args.bs)):
             opt.zero_grad(set_to_none=True)
             q = noise_injection(bank[ids], variance=0.016, device=device)
@@ -122,12 +121,16 @@ def train(args):
             groups = [candidates([nouns[j] for j in near]) for near in neighbors.tolist()]
             anchors = [[e.name for e in group if sum(e.support) >= 3] for group in groups]
             target = [captions[j] for j in ids.tolist()]
-            teacher_ids = teacher_order[i*args.bs:(i+1)*args.bs]
+            supervision = online_targets(teacher, tokenizer, model, vocab, q, retrieved,
+                                         groups, anchors, target, args.teacher_batch)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
                 embeds, labels, _, _ = mixed_inputs(model, vocab, q, retrieved, groups, anchors, target)
                 ce = caption_loss(model, embeds, labels)
-                pred = model.utility(tx[teacher_ids].float())
-            aux = objective(pred.float(), ty[teacher_ids])
+            if supervision is not None:
+                features, targets = supervision
+                aux = objective(model.utility(features), targets)
+            else:
+                aux = ce.new_zeros(())
             loss = ce + args.aux_weight * aux
             if args.smoke:
                 check_gradients(ce, model)
@@ -143,18 +146,18 @@ def train(args):
                 print("Joint smoke passed, CE and auxiliary loss:", ce.item(), aux.item())
                 return
             if i % 50 == 0 or i + 1 == batches:
-                avg, caption, teacher = (totals / min(len(order), (i+1)*args.bs)).tolist()
+                avg, caption, aux_mean = (totals / min(len(order), (i+1)*args.bs)).tolist()
                 print(f"Joint epoch {epoch}/{args.epochs} batch {i+1}/{batches} "
-                      f"loss {avg:.5f} CE {caption:.5f} auxiliary {teacher:.5f}", flush=True)
+                      f"loss {avg:.5f} CE {caption:.5f} auxiliary {aux_mean:.5f}", flush=True)
         opt.zero_grad(set_to_none=True)
         save_epoch(args.out_dir, epoch, avg, *state)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    for flag in ("device", "base", "teacher", "language_model", "out_dir"):
+    for flag in ("device", "base", "language_model", "out_dir"):
         parser.add_argument("--" + flag, required=True)
-    for flag in ("epochs", "bs"):
+    for flag in ("epochs", "bs", "teacher_batch"):
         parser.add_argument("--" + flag, required=True, type=int)
     for flag in ("gpt_lr", "mapping_lr", "utility_lr", "aux_weight"):
         parser.add_argument("--" + flag, required=True, type=float)

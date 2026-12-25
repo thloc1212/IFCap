@@ -1,6 +1,6 @@
 # Chạy IFCap trên Molab
 
-Để fine-tune chung GPT-2, mapping và CPUL, xem [CPUL Joint](JOINT.md) với run `cpul-joint-01` và cờ `--joint`.
+Để fine-tune chung GPT-2, mapping và CPUL, xem [CPUL Joint](JOINT.md) với run `cpul-2stage-01` và cờ `--joint`.
 
 Thí nghiệm [CPUL trên Flickr30k](CPUL.md) dùng checkpoint đã đóng băng của `repro-02` và cờ `--cpul`. Khối lệnh bên dưới dành cho baseline IFCap.
 

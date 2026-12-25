@@ -122,14 +122,14 @@ class JointTests(unittest.TestCase):
             self.assertEqual(restored, 1)
             torch.testing.assert_close(self.inputs()[0], expected)
 
-    def test_compare_joint_one_winner_and_both_references(self):
+    def test_compare_joint_one_winner_without_cpul_run(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(molab, "LOCAL", True), \
                 patch.object(molab, "push"), patch.object(molab, "RUNS", Path(tmp)):
             root = Path(tmp) / "flickr30k"
-            run = root / "cpul-joint-01"
+            run = root / "cpul-2stage-01"
             run.mkdir(parents=True)
             molab.write_json(run / "config.json", {"joint": {}})
-            for name, epoch, score in [("repro-02", 17, 63), ("cpul-01", 4, 60)]:
+            for name, epoch, score in [("repro-02", 17, 63)]:
                 folder = root / name
                 folder.mkdir()
                 molab.write_json(folder/"comparison.json",
@@ -146,7 +146,7 @@ class JointTests(unittest.TestCase):
                 self.assertFalse(ev.call_args.args[0].full)
             report = json.loads((run/"comparison.json").read_bytes())
             self.assertEqual(report["delta_vs_repro_02"]["CIDEr"], -2)
-            self.assertEqual(report["delta_vs_cpul_01"]["CIDEr"], 1)
+            self.assertNotIn("delta_vs_cpul_01", report)
 
 
 if __name__ == "__main__":
