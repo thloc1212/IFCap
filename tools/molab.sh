@@ -3,12 +3,16 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 export LC_ALL=C LANG=C PYTHONUTF8=1 PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+# Molab can omit the script directory from sys.path (Python safe path).
+# Use absolute paths so train, evaluation and checkpoint workers can change cwd.
+export PYTHONPATH="$PWD/tools:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export IFCAP_HOME="${IFCAP_HOME:-/marimo/ifcap}"
 export RCLONE_CONFIG=/marimo/secrets/rclone.conf
 export PATH="$IFCAP_HOME/bin:$PATH"
 venv="$PWD/.venv-molab"
 cmd=${1:-help}
 if [[ $cmd == setup ]]; then
+    python3 tools/molab.py --help >/dev/null
     python3 tools/bootstrap.py
     python3 -c 'import torch, torchvision; assert torch.cuda.is_available(), "Choose a GPU runtime in Molab"; print("Base PyTorch",torch.__version__,torch.cuda.get_device_name(0))'
     if [[ ! -x "$venv/bin/python" ]]; then
@@ -20,6 +24,8 @@ if [[ $cmd == setup ]]; then
     "$py" -m pip install --disable-pip-version-check -c "$venv/gpu.txt" -r tools/requirements-molab.txt
     "$py" -m pip install --no-deps --no-build-isolation "clip @ git+https://github.com/openai/CLIP.git@a9b1bf5920416aaeaec965c25dd9e8f98c864f16"
     "$py" -c 'import torch, torchvision, clip, pandas, transformers; from transformers import AdamW; assert torch.cuda.is_available(); print(torch.__version__,transformers.__version__)'
+    "$py" src/main.py --help >/dev/null
+    "$py" src/validation.py --help >/dev/null
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     exec python3 tools/molab.py --help
 elif [[ ! -x "$venv/bin/python" ]]; then
