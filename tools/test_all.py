@@ -1,0 +1,118 @@
+"""Exercise unattended startup and live logs without a GPU or Drive."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import assets
+import molab
+
+
+class AllTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.run_dir = self.base / "runs/flickr30k/repro-01"
+        self.enterContext(patch.multiple(molab, DATA=self.base, RUNS=self.base / "runs", LOCAL=True))
+        self.enterContext(patch.object(assets, "LOCAL", True))
+        self.enterContext(patch.object(molab.flickr_val, "DATA", self.base))
+        self.enterContext(patch.object(assets, "rc", side_effect=AssertionError("Unexpected rclone call")))
+        for folder in ("retrieved_sentences", "retrieved_entity"):
+            directory = self.base / "annotations" / folder
+            directory.mkdir(parents=True)
+            (directory / molab.flickr_val.NAME).touch()
+
+    def auto(self):
+        with patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", "repro-01"]), \
+                patch.dict(os.environ), patch.object(molab, "revision", return_value="test"):
+            molab.main()
+
+    def test_interruption_and_resume(self):
+        calls = []
+
+        def simulate(script, args, log):
+            calls.append(args)
+            if "--smoke" in args:
+                return
+            if "--resume_state" not in args:
+                self.checkpoint(1)
+                raise RuntimeError("session interrupted")
+            self.checkpoint(30)
+
+        with patch.object(molab, "setup_data") as setup, \
+                patch.object(molab, "execute", side_effect=simulate), \
+                patch.object(molab, "validate_flickr") as validate, \
+                patch.object(molab, "compare_flickr") as compare:
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.auto()
+            self.assertFalse((self.run_dir / "COMPLETE.json").exists())
+            # A partial newer file must never be loaded.
+            (self.run_dir / "epoch-002.pt").write_bytes(b"partial")
+            self.auto()
+            self.auto()
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(["--smoke" in args for args in calls], [True, False, True, False])
+            self.assertIn(str(self.run_dir / "epoch-001.pt"), calls[3])
+            self.assertEqual(setup.call_count, 2)
+            validate.assert_called_once_with(self.run_dir, self.run_dir / "epoch-001.pt")
+            compare.assert_called_once_with(self.run_dir)
+            self.assertTrue((self.run_dir / "COMPLETE.json").exists())
+
+    def checkpoint(self, epoch):
+        path = self.run_dir / f"epoch-{epoch:03d}.pt"
+        path.write_bytes(b"test fixture")
+        path.with_suffix(".ok").write_text(molab.digest(path))
+        path.with_suffix(".json").write_text("{}")
+
+    def test_failed_setup_never_starts_training(self):
+        with patch.object(molab, "setup_data", side_effect=RuntimeError("offline")), \
+                patch.object(molab, "execute") as train:
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                self.auto()
+            train.assert_not_called()
+
+    def test_log_and_failure(self):
+        log, terminal = io.StringIO(), io.StringIO()
+        script = self.base / "fail.py"
+        script.write_text("print('diagnostic')\nraise SystemExit(5)\n")
+        with contextlib.redirect_stdout(terminal), self.assertRaises(subprocess.CalledProcessError) as exc:
+            molab.execute(str(script), [], log)
+        self.assertEqual(exc.exception.returncode, 5)
+        self.assertEqual(log.getvalue(), "diagnostic\n")
+        self.assertEqual(terminal.getvalue(), log.getvalue())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses Linux file locks")
+    def test_viewer_can_reattach(self):
+        import shutil
+        import signal
+        import time
+
+        viewer = self.base / "launch.py"
+        shutil.copyfile(Path(__file__).with_name("launch.py"), viewer)
+        (self.base / "molab.sh").write_text(
+            'echo "$@" >> "$IFCAP_HOME/invocations"\necho one\nsleep 2\necho done\n')
+        command = [sys.executable, viewer, "flickr30k", "repro-01"]
+        env = dict(os.environ, IFCAP_HOME=str(self.base))
+        started = self.base / "invocations"
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as first:
+            for _ in range(100):
+                if started.exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(started.exists())
+            first.send_signal(signal.SIGINT)
+            first.communicate(timeout=4)
+        second = subprocess.check_output(command, env=env, text=True, timeout=6)
+        self.assertIn("already running", second)
+        self.assertIn("done", second)
+        self.assertEqual(started.read_text(), "auto flickr30k repro-01\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -113,14 +113,41 @@ def training_flags(ds):
 
 def execute(script, flags, log=None):
     cmd = [sys.executable, "-u", str(ROOT / "src" / script), *flags]
-    subprocess.run(cmd, cwd=DATA, stdout=log, stderr=subprocess.STDOUT, check=True)
+    if log is None:
+        subprocess.run(cmd, cwd=DATA, stderr=subprocess.STDOUT, check=True)
+        return
+    # Mirror output to the terminal and to the checkpointed training log.
+    with subprocess.Popen(cmd, cwd=DATA, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, encoding="utf-8", errors="replace") as child:
+        for line in child.stdout:
+            log.write(line)
+            log.flush()
+            print(line, end="", flush=True)
+        if child.wait():
+            raise subprocess.CalledProcessError(child.returncode, cmd)
+
+
+def setup_data(ds):
+    prepare()
+    if ds == "flickr30k":
+        flickr_val.build()
 
 
 def train(ds, run, resume):
+    automatic = resume is None
     names = listing(run)
+    print("Results:", run if LOCAL else remote_dir(run), flush=True)
     if "COMPLETE.json" in names:
         print("Already completed:", run.name)
+        if "comparison.json" in names:
+            print(fetch(run, "comparison.json").read_text(encoding="utf-8"))
         return
+    if automatic:
+        resume = "config.json" in names
+        if names and not resume:
+            raise SystemExit("Incomplete run metadata. Check the run directory before reusing this ID.")
+        print("Resuming" if resume else "New run", run.name, flush=True)
+        setup_data(ds)
     flags = training_flags(ds)
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "flags": flags}
     if ds == "flickr30k":
@@ -161,6 +188,7 @@ def train(ds, run, resume):
     print("Training log:", log, flush=True)
     last = f"epoch-{EPOCHS[ds]:03d}"
     if last not in verified_epochs(names):
+        print(f"Checking one batch on {DEVICE} before training ({EPOCHS[ds]} epochs).", flush=True)
         with log.open("a", encoding="utf-8") as output:
             execute("main.py", [*flags, "--out_dir", str(run), "--smoke"], output)
             print("Smoke batch passed. Starting training.", flush=True)
@@ -169,6 +197,9 @@ def train(ds, run, resume):
         raise SystemExit("Final checkpoint has not been verified")
     if ds == "flickr30k":
         compare_flickr(run)
+    elif automatic and ds == "coco":
+        evaluate(argparse.Namespace(command="eval", dataset=ds, run_id=run.name,
+                                    epoch=EPOCHS[ds], full=False, debug=False), run)
     push(run, "train.log")
     write_json(run / "COMPLETE.json", {"epoch": EPOCHS[ds], "sha": config["sha"]})
     push(run, "COMPLETE.json")
@@ -321,7 +352,7 @@ def main():
         sync_epoch(Path(sys.argv[2]).resolve())
         return
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["setup", "run", "resume", "status", "logs", "eval", "score"])
+    parser.add_argument("command", choices=["setup", "auto", "run", "resume", "status", "logs", "eval", "score"])
     parser.add_argument("dataset", choices=RELEASE)
     parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
     parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
@@ -333,17 +364,17 @@ def main():
         parser.error("Use letters, digits, underscores and hyphens for the run ID.")
     if cmd in ("setup", "score") and args.run_id:
         parser.error("This command takes only the dataset.")
-    if cmd in ("run", "resume", "status", "logs") and (not args.run_id or ds == "nocaps"):
+    if cmd in ("auto", "run", "resume", "status", "logs") and (not args.run_id or ds == "nocaps"):
         parser.error("Provide coco or flickr30k and a run ID. NoCaps is evaluation only.")
     if args.epoch is not None and (cmd != "eval" or not args.run_id or args.epoch < 1):
         parser.error("--epoch requires eval with a run ID and a positive epoch number.")
     if cmd == "setup":
-        prepare()
-        if ds == "flickr30k":
-            flickr_val.build()
+        setup_data(ds)
         return
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
-    if cmd == "status":
+    if cmd == "auto":
+        train(ds, run, resume=None)
+    elif cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
         if "best.json" in names:

@@ -64,7 +64,7 @@ def train(
     for epoch in range(start_epoch, epochs):
         # visualization
         sys.stdout.flush()
-        print(f">>> Training epoch {epoch}")
+        print(f">>> Training epoch {epoch + 1}/{epochs} ({len(dataloader)} batches)")
         progress = tqdm(total=len(dataloader), desc=output_prefix, disable=not sys.stderr.isatty())
         train_loss_sum = 0
         epoch_loss = 0.0
@@ -112,7 +112,8 @@ def train(
             epoch_loss += loss.item()
             log_iters = len(dataloader)//5 if len(dataloader) > 5 else len(dataloader)
             if (idx + 1) % (log_iters) == 0:
-                print('epoch {}, iter {}, average train loss: {}'.format(epoch, idx, train_loss_sum / log_iters))
+                print(f"Epoch {epoch+1}/{epochs}, batch {idx+1}/{len(dataloader)}, "
+                      f"mean loss {train_loss_sum / log_iters:.5f}")
                 train_loss_sum = 0
                 if not args.state_dir:
                     torch.save(model.state_dict(), os.path.join(output_dir, f"{output_prefix}_latest.pt"))

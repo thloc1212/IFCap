@@ -2,44 +2,48 @@
 
 Nhánh `molab` dùng dữ liệu ảnh đã trích xuất từ [IFCap v1.0](https://github.com/boreng0817/IFCap/releases/tag/v1.0), [OpenAI CLIP ViT-B/32](https://github.com/openai/CLIP) và [GPT-2](https://huggingface.co/openai-community/gpt2/tree/607a30d783dfa663caf39e06633721c8d4cfcd7e). Các file có SHA-256 trong [tools/assets.json](tools/assets.json). Các bước dưới đây không cần tải ảnh gốc hay chạy lại retrieval.
 
-## Chuẩn bị một phiên GPU
+## Dán một lần để chạy Flickr30k
 
 Chọn máy Linux x86-64 đã có PyTorch và torchvision hỗ trợ CUDA. Upload file riêng `KLTN_DRIVE_PRIVATE.env` vào `/marimo/` mỗi phiên. File cần có biến `RCLONE_CONFIG_B64` chứa remote `kltnbackup`. Launcher chỉ ghi cấu hình của remote này vào `/marimo/secrets/rclone.conf` với quyền 600.
 
-Chạy trong Bash. Lần đầu lấy SHA của nhánh, lưu lại SHA in ra để dùng khi resume. Nếu đã có SHA, thay dòng gán SHA bằng giá trị đã lưu.
+Chạy khối Bash này trong terminal Molab. Lệnh tự cài môi trường, chuẩn bị dữ liệu, kiểm thử một batch, train 30 epoch, chấm validation, chọn best rồi chấm test và lưu kết quả. Log hiện ngay trong terminal. Bạn có thể dán lại khi mất phiên. Khi nhánh có commit mới, dùng SHA đã in ra trong lần đầu để tiếp tục cùng thí nghiệm.
 
 ```bash
 (
 set -euo pipefail
 export LC_ALL=C LANG=C
-PROJECT=ifcap REPO=https://github.com/thloc1212/IFCap.git BRANCH=molab DS=flickr30k
+PROJECT=ifcap REPO=https://github.com/thloc1212/IFCap.git BRANCH=molab
+DS=flickr30k RUN_ID=repro-01
+test -s /marimo/KLTN_DRIVE_PRIVATE.env || { echo "Thiếu KLTN_DRIVE_PRIVATE.env"; exit 1; }
 SHA=$(git ls-remote --exit-code "$REPO" "refs/heads/$BRANCH" | cut -f1)
 echo "$SHA"
-test -s /marimo/KLTN_DRIVE_PRIVATE.env
 SRC="/marimo/$PROJECT/src-$SHA"
 if [ ! -d "$SRC/.git" ]; then
   git clone --single-branch --branch "$BRANCH" "$REPO" "$SRC"
 fi
-git -C "$SRC" checkout --detach "$SHA"
 cd "$SRC"
-bash tools/molab.sh setup "$DS"
+if [ "$(git rev-parse HEAD)" != "$SHA" ]; then git checkout --detach "$SHA"; fi
+bash tools/molab.sh all "$DS" "$RUN_ID"
 )
 ```
 
-Setup tạo môi trường `.venv-molab`, dùng lại PyTorch và torchvision của máy, cài Transformers 4.45.2 và Java 11. Bản gốc dùng Transformers 4.19.2. Setup chỉ chuẩn bị môi trường và dữ liệu. Cả ba dataset dùng chung 4,83 GB file tải về và khoảng 4,47 GB sau giải nén. Cần thêm chỗ cho môi trường và checkpoint. Mỗi checkpoint đầy đủ có thể chiếm khoảng 2,1 GB.
+Trong cùng phiên, `Ctrl+C` đóng phần xem log của `all`. Job vẫn chạy nếu phiên Molab còn hoạt động. Dán lại khối trên để nối vào log của job hiện tại. Không chạy cùng mã trên hai máy vì khóa chống chạy trùng chỉ bảo vệ trong một phiên. Khi mở phiên mới, upload lại file env và dán lại lệnh để tiếp tục từ epoch đã xác minh. Nếu đã hoàn tất, launcher bỏ qua train. Muốn train thí nghiệm mới thì đổi `RUN_ID`.
+
+Log đầy đủ nằm ở `/marimo/ifcap/logs/flickr30k/repro-01.log`. Kết quả lưu tại `kltnbackup:KLTNRUNS/ifcap/runs/flickr30k/repro-01/`. Để chạy COCO với 5 epoch và chấm checkpoint cuối, đổi thành `DS=coco RUN_ID=baseline-01`. NoCaps chỉ dùng để đánh giá.
+
+Launcher tạo môi trường `.venv-molab`, dùng lại PyTorch và torchvision của máy, cài Transformers 4.45.2 và Java 11. Bản gốc dùng Transformers 4.19.2. Cả ba dataset dùng chung 4,83 GB file tải về và khoảng 4,47 GB sau giải nén. Cần thêm chỗ cho môi trường và checkpoint. Mỗi checkpoint đầy đủ có thể chiếm khoảng 2,1 GB.
 
 Dữ liệu dùng chung ở `kltnbackup:KLTNRUNS/ifcap/data/images/v1.0/`. Launcher ưu tiên file local khớp SHA-256, rồi đến Drive. File thiếu trên Drive được bổ sung từ nguồn gốc và kiểm tra bằng `rclone check`. Lỗi kết nối, xác thực hoặc sai checksum sẽ dừng lệnh.
 
 ## Flickr30k · 30 epoch và chọn best theo CIDEr
 
-Khối setup chỉ cài môi trường và chuẩn bị dữ liệu. Khi muốn huấn luyện, dùng lệnh riêng trong thư mục mã nguồn của SHA đã chọn.
+Khối trên đã chạy toàn bộ thí nghiệm. Bảng dưới đây dành cho thao tác riêng trong thư mục mã nguồn khi cần.
 
 | Mục tiêu | Lệnh Bash |
 | --- | --- |
-| Train mới | `bash tools/molab.sh run flickr30k repro-01` |
-| Tiếp tục cùng thí nghiệm sau setup | `bash tools/molab.sh resume flickr30k repro-01` |
+| Chỉ chuẩn bị môi trường và dữ liệu | `bash tools/molab.sh setup flickr30k` |
 | Kiểm tra best và các epoch đã xác minh | `bash tools/molab.sh status flickr30k repro-01` |
-| Xem log | `tail -n 50 -F /marimo/ifcap/runs/flickr30k/repro-01/train.log` |
+| Xem riêng log của lệnh all | `tail -n 50 -F /marimo/ifcap/logs/flickr30k/repro-01.log` |
 | Chấm thêm METEOR và SPICE cho best | `bash tools/molab.sh eval flickr30k repro-01 --full` |
 | Chấm một epoch cụ thể | `bash tools/molab.sh eval flickr30k repro-01 --epoch 15` |
 
