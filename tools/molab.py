@@ -20,6 +20,33 @@ DEVICE = os.environ.get("IFCAP_DEVICE", "cuda:0")
 RUNS = HOME / "runs"
 CPUL_BASE = {"run": "repro-02", "epoch": 17,
              "sha256": "c795c5163c393325a3575f3c4e5f9d3530c2525888ec3c7a7bc5fb80d70a7931"}
+JOINT_EPOCHS = 10
+TEACHER = {"run": "cpul-01", "epoch": 4,
+           "best": "4bfb240bf49397b5d1886961886771a0db59af8a9276458a652aaa042c205d30",
+           "manifest": "2ba8f71cc79a1fe77409e48cf4e616942e1118fc10995ae664fd9ddde8134592"}
+
+
+def teacher_parts(directory, smoke):
+    manifest = json.loads(fetch(directory, "labels.json", TEACHER["manifest"]).read_bytes())
+    for name, checksum in manifest["parts"].items():
+        print("Checking CPUL teacher cache:", name, flush=True)
+        yield fetch(directory, name, checksum)
+        if smoke:
+            return
+
+
+def joint_flags():
+    teacher = RUNS / "flickr30k" / TEACHER["run"]
+    fetch(teacher, "best.pt", TEACHER["best"])
+    return ["--device", DEVICE, "--base", str(frozen_base()), "--teacher", str(teacher),
+            "--language_model", str(MODELS / "gpt2"), "--bs", str(BATCH_SIZE["flickr30k"]),
+            "--epochs", str(JOINT_EPOCHS), "--gpt_lr", "2e-6", "--mapping_lr", "1e-5",
+            "--utility_lr", "1e-4", "--aux_weight", "0.01"]
+
+
+def is_joint(run):
+    path = run / "config.json"
+    return path.is_file() and "joint" in json.loads(path.read_bytes())
 
 
 def frozen_base():
@@ -157,7 +184,7 @@ def setup_data(ds):
         flickr_val.build()
 
 
-def train(ds, run, resume, cpul=False):
+def train(ds, run, resume, cpul=False, joint=False):
     automatic = resume is None
     names = listing(run)
     print("Results:", run if LOCAL else remote_dir(run), flush=True)
@@ -172,16 +199,27 @@ def train(ds, run, resume, cpul=False):
             raise SystemExit("Incomplete run metadata. Check the run directory before reusing this ID.")
         print("Resuming" if resume else "New run", run.name, flush=True)
         setup_data(ds)
-    flags = cpul_flags() if cpul else training_flags(ds)
-    config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "flags": flags}
-    if cpul:
+    epochs = JOINT_EPOCHS if joint else EPOCHS[ds]
+    config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0"}
+    extra = ["--out_dir", str(run)]
+    if joint:
+        flags = joint_flags()
+        schedule = "5% warmup + cosine"
+        config["joint"] = {"base": CPUL_BASE, "teacher": TEACHER, "epochs": epochs}
+        script = "joint_train.py"
+        print("Joint student: repro-02 + cpul-01. Train GPT-2, mapping and utility together.", flush=True)
+    elif cpul:
+        flags = cpul_flags()
+        schedule = "CPUL cosine LR"
         config["cpul"] = CPUL_BASE
-        extra = ["--out_dir", str(run)]
         script = "cpul_train.py"
         print("CPUL: frozen repro-02 epoch 17, training the utility and interaction heads", flush=True)
     else:
+        flags = training_flags(ds)
+        schedule = f"warmup={WARMUP[ds]} steps"
         extra = ["--state_dir", str(run), "--out_dir", str(run)]
         script = "main.py"
+    config["flags"] = flags
     if ds == "flickr30k":
         if not all((DATA / "annotations" / folder / flickr_val.NAME).is_file()
                    for folder in ("retrieved_sentences", "retrieved_entity")):
@@ -217,11 +255,10 @@ def train(ds, run, resume, cpul=False):
         push(run, "config.json", "versions.txt")
     log = run / "train.log"
     print("Training log:", log, flush=True)
-    last = f"epoch-{EPOCHS[ds]:03d}"
+    last = f"epoch-{epochs:03d}"
     if last not in verified_epochs(names):
-        schedule = "CPUL cosine LR" if cpul else f"warmup={WARMUP[ds]} steps"
         print(f"Checking one batch on {DEVICE}: batch={BATCH_SIZE[ds]}, "
-              f"epochs={EPOCHS[ds]}, {schedule}", flush=True)
+              f"epochs={epochs}, {schedule}", flush=True)
         with log.open("a", encoding="utf-8") as output:
             execute(script, [*flags, "--out_dir", str(run), "--smoke"], output)
             print("Smoke batch passed. Starting training.", flush=True)
@@ -234,7 +271,7 @@ def train(ds, run, resume, cpul=False):
         evaluate(argparse.Namespace(command="eval", dataset=ds, run_id=run.name,
                                     epoch=EPOCHS[ds], full=False, debug=False), run)
     push(run, "train.log")
-    write_json(run / "COMPLETE.json", {"epoch": EPOCHS[ds], "sha": config["sha"]})
+    write_json(run / "COMPLETE.json", {"epoch": epochs, "sha": config["sha"]})
     push(run, "COMPLETE.json")
     print("Completed", run.name)
 
@@ -247,7 +284,7 @@ RELEASE = {
 }
 
 
-def validation_flags(ds, checkpoint, out, *, validation=False, cpul=False, threshold=None):
+def validation_flags(ds, checkpoint, out, *, validation=False, cpul=False, threshold=None, joint=False):
     split = "nocaps_corpus" if ds == "nocaps" else "test_captions"
     retrieval = {"coco": "coco_image_coco_9", "flickr30k": "flickr30k_image_flickr30k_7",
                  "nocaps": "coco_image_nocaps_7"}[ds]
@@ -276,6 +313,10 @@ def validation_flags(ds, checkpoint, out, *, validation=False, cpul=False, thres
         flags += ["--entity_filtering", "--K", "5" if ds == "coco" else "3"]
     if ds == "flickr30k":
         flags.append("--using_greedy_search")
+    if joint:
+        if ds != "flickr30k" or cpul:
+            raise ValueError("Incompatible joint evaluation settings")
+        flags.append("--joint")
     return flags
 
 
@@ -295,7 +336,8 @@ def validate_flickr(run, checkpoint):
         raise SystemExit("Incomplete validation history. Check the run ID and Drive files.")
     out = run / "validation" / checkpoint.stem
     out.mkdir(parents=True, exist_ok=True)
-    flags = validation_flags("flickr30k", checkpoint, out, validation=True, cpul=is_cpul(run))
+    flags = validation_flags("flickr30k", checkpoint, out, validation=True,
+                             cpul=is_cpul(run), joint=is_joint(run))
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
     execute("validation.py", flags)
     pred = out / "flickr30k_generated_captions.json"
@@ -328,20 +370,22 @@ def validate_flickr(run, checkpoint):
 def compare_flickr(run):
     """Freeze the validation choice before scoring any test predictions."""
     best = json.loads((run / "best.json").read_bytes())
-    if len(best["history"]) != EPOCHS["flickr30k"]:
+    joint = is_joint(run)
+    expected = JOINT_EPOCHS if joint else EPOCHS["flickr30k"]
+    if len(best["history"]) != expected:
         raise SystemExit("Incomplete validation history. Refusing test evaluation.")
     reference = evaluate(argparse.Namespace(command="score", dataset="flickr30k",
                                             run_id=None, full=False, debug=False), run)
     report = {"selected_by": "validation CIDEr", "best_epoch": best["epoch"],
               "author_test_x100": reference, "test": {}}
-    epochs = [best["epoch"]] if is_cpul(run) else [best["epoch"], 15, EPOCHS["flickr30k"]]
+    epochs = [best["epoch"]] if is_cpul(run) or joint else [best["epoch"], 15, expected]
     for epoch in dict.fromkeys(epochs):
         args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
                                   epoch=epoch, full=False, debug=False)
         actual = evaluate(args, run)
         delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
         report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
-        if is_cpul(run):
+        if is_cpul(run) or joint:
             base = RUNS / "flickr30k" / CPUL_BASE["run"]
             baseline = json.loads(fetch(base, "comparison.json").read_bytes())
             if baseline["best_epoch"] != CPUL_BASE["epoch"]:
@@ -350,6 +394,15 @@ def compare_flickr(run):
             report["repro_02_test_x100"] = scores
             report["delta_vs_repro_02"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
             print("CPUL difference vs repro-02:", report["delta_vs_repro_02"])
+            if joint:
+                teacher = RUNS / "flickr30k" / TEACHER["run"]
+                prior = json.loads(fetch(teacher, "comparison.json").read_bytes())
+                if prior["best_epoch"] != TEACHER["epoch"]:
+                    raise ValueError("CPUL reference epoch changed")
+                scores = prior["test"][str(TEACHER["epoch"])]["scores_x100"]
+                report["cpul_01_test_x100"] = scores
+                report["delta_vs_cpul_01"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
+                print("Joint difference vs cpul-01:", report["delta_vs_cpul_01"])
         print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
     write_json(run / "comparison.json", report)
     push(run, "comparison.json")
@@ -383,7 +436,8 @@ def evaluate(args, run):
         if cpul:
             row = next(r for r in read_best(run)["history"] if r["epoch"] == epoch)
             threshold = row["selection"]["threshold"]
-        flags = validation_flags(ds, checkpoint, out, cpul=cpul, threshold=threshold)
+        flags = validation_flags(ds, checkpoint, out, cpul=cpul, threshold=threshold,
+                                 joint=bool(args.run_id and is_joint(run)))
         if args.debug:
             flags.append("--debug")
         write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
@@ -418,11 +472,16 @@ def main():
     parser.add_argument("dataset", choices=RELEASE)
     parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
     parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
-    parser.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
+    mode.add_argument("--joint", action="store_true", help="Jointly fine-tune IFCap and CPUL")
     parser.add_argument("--epoch", type=int, help="Select a completed epoch, numbered from 1")
     parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
     args = parser.parse_args()
     cmd, ds = args.command, args.dataset
+    if args.joint and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
+                       or args.run_id in (CPUL_BASE["run"], TEACHER["run"])):
+        parser.error("Use --joint with a new Flickr30k training run ID.")
     if args.cpul and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                       or args.run_id == CPUL_BASE["run"]):
         parser.error("Use --cpul with a separate Flickr30k training run ID.")
@@ -439,7 +498,7 @@ def main():
         return
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
     if cmd == "auto":
-        train(ds, run, resume=None, cpul=args.cpul)
+        train(ds, run, resume=None, cpul=args.cpul, joint=args.joint)
     elif cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
@@ -456,7 +515,7 @@ def main():
     elif cmd in ("eval", "score"):
         evaluate(args, run)
     else:
-        train(ds, run, cmd == "resume", cpul=args.cpul)
+        train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint)
 
 
 if __name__ == "__main__":

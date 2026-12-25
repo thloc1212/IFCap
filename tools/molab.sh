@@ -37,10 +37,13 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" src/validation.py --help >/dev/null
     if [[ " $* " == *" --cpul "* ]]; then
         "$py" src/cpul_train.py --help >/dev/null
+    elif [[ " $* " == *" --joint "* ]]; then
+        "$py" src/joint_train.py --help >/dev/null
     fi
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     echo "Background run + tail: bash tools/molab.sh all flickr30k repro-03"
     echo "CPUL on frozen repro-02: bash tools/molab.sh all flickr30k cpul-01 --cpul"
+    echo "Joint fine-tuning: bash tools/molab.sh all flickr30k cpul-joint-01 --joint"
     echo "View the session log only: bash tools/molab.sh tail flickr30k repro-03"
     exec python3 tools/molab.py --help
 elif [[ ! -x "$venv/bin/python" ]]; then

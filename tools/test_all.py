@@ -116,8 +116,51 @@ class AllTests(unittest.TestCase):
         self.assertEqual(log.getvalue(), "diagnostic\n")
         self.assertEqual(terminal.getvalue(), log.getvalue())
 
+    def test_joint_auto_resume_and_done(self):
+        self.run_dir = self.run_dir.with_name("cpul-joint-01")
+        calls = []
+
+        def worker(script, flags, output):
+            self.assertEqual(script, "joint_train.py")
+            self.assertEqual(flags[flags.index("--epochs")+1], "10")
+            self.assertEqual(flags[flags.index("--bs")+1], "256")
+            self.assertIn("--teacher", flags)
+            calls.append(flags)
+            if "--smoke" in flags:
+                return
+            if "--resume_state" not in flags:
+                self.checkpoint(1)
+                raise RuntimeError("session interrupted")
+            self.checkpoint(10)
+
+        original = molab.fetch
+
+        def local(run, name, *args):
+            if name == "best.pt":
+                return run / name
+            return original(run, name, *args)
+
+        with patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", "cpul-joint-01", "--joint"]), \
+                patch.object(molab, "revision", return_value="fake"), patch.dict(os.environ), \
+                patch.object(molab, "fetch", side_effect=local), \
+                patch.object(molab, "setup_data"), patch.object(molab, "execute", side_effect=worker), \
+                patch.object(molab, "validate_flickr"), patch.object(molab, "compare_flickr") as compare:
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                molab.main()
+            molab.main()
+            molab.main()
+            self.assertTrue(molab.is_joint(self.run_dir))
+            self.assertFalse(molab.is_cpul(self.run_dir))
+            self.assertEqual(len(calls), 4)
+            self.assertIn(str(self.run_dir / "epoch-001.pt"), calls[-1])
+            compare.assert_called_once_with(self.run_dir)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses Linux file locks")
     def test_viewer_can_reattach(self):
+        self.check_reattach("cpul-01", "--cpul")
+        self.check_reattach("cpul-joint-01", "--joint")
+
+    def check_reattach(self, run_id, mode):
         import shutil
         import signal
         import time
@@ -126,9 +169,10 @@ class AllTests(unittest.TestCase):
         shutil.copyfile(Path(__file__).with_name("launch.py"), viewer)
         (self.base / "molab.sh").write_text(
             'echo "$@" >> "$IFCAP_HOME/invocations"\necho one\nsleep 2\necho done\n')
-        command = [sys.executable, viewer, "flickr30k", "cpul-01", "--cpul"]
+        command = [sys.executable, viewer, "flickr30k", run_id, mode]
         env = dict(os.environ, IFCAP_HOME=str(self.base))
         started = self.base / "invocations"
+        started.unlink(missing_ok=True)
         with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True,
                               start_new_session=True) as first:
             for _ in range(100):
@@ -144,7 +188,7 @@ class AllTests(unittest.TestCase):
         second = subprocess.check_output(command, env=env, text=True, timeout=6)
         self.assertIn("already running", second)
         self.assertIn("done", second)
-        self.assertEqual(started.read_text(), "auto flickr30k cpul-01 --cpul\n")
+        self.assertEqual(started.read_text(), f"auto flickr30k {run_id} {mode}\n")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses GNU tail")
     def test_tail_only_never_starts_worker(self):

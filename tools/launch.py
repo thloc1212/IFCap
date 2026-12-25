@@ -73,7 +73,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset", choices=("flickr30k", "coco"))
     parser.add_argument("run_id")
-    parser.add_argument("--cpul", action="store_true", help="Train the frozen IFCap utility selector")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cpul", action="store_true", help="Train the frozen IFCap utility selector")
+    mode.add_argument("--joint", action="store_true", help="Fine-tune IFCap and CPUL jointly")
     parser.add_argument("--tail-only", action="store_true", help="Show logs without starting any job")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", args.run_id):
@@ -82,6 +84,8 @@ def main():
     command = ["bash", str(Path(__file__).with_name("molab.sh")), "auto", args.dataset, args.run_id]
     if args.cpul:
         command.append("--cpul")
+    if args.joint:
+        command.append("--joint")
     try:
         return follow(command, log, tail_only=args.tail_only)
     except KeyboardInterrupt:

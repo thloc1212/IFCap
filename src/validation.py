@@ -175,6 +175,11 @@ def validation_coco_flickr30k(
     test_rt_id = [l[0] for l in annotations]
     test_rt_caps = [cap for image_id in test_rt_id for cap in eval_rt[image_id][:args.k]]
     selector = None
+    if args.joint:
+        from joint import eval_vocabulary, mixed_inputs
+        vocab, groups = eval_vocabulary(tokenizer, {key: eval_rt[key] for key in test_rt_id})
+        if len(vocab.names) != len(model.noun_vectors):
+            raise ValueError("Joint noun vocabulary does not match the checkpoint")
     if args.cpul_head:
         from cpul import Selector, calibrate
         selector = Selector(args.cpul_head, {k: eval_rt[k] for k in test_rt_id}, encoder, device)
@@ -226,12 +231,17 @@ def validation_coco_flickr30k(
 
         rt_feats = eval_rt_dic[image_id]
         rt_feats = rt_feats.to(torch.float32)
-        if selector:
+        if args.joint:
+            group = groups[image_id]
+            detected_objects = [name for count, name in retrieved_entities[image_id] if count >= args.K]
+            embeddings, _, weights, gates = mixed_inputs(
+                model, vocab, image_features, rt_feats[None], [group], [detected_objects])
+        elif selector:
             continuous_embeddings = soft_cache[image_id]
         else:
             continuous_embeddings = model.mapping_network(image_features, rt_feats.unsqueeze(0)).view(-1, args.continuous_prompt_length, model.gpt_hidden_size)
 
-        if args.using_hard_prompt:
+        if args.using_hard_prompt and not args.joint:
             key = image_id
             if selector:
                 detected_objects, utilities = selector.decide(key, scores[key], threshold)
@@ -259,7 +269,7 @@ def validation_coco_flickr30k(
                 embeddings = torch.cat((continuous_embeddings, discrete_embeddings), dim = 1)
             else:
                 embeddings = torch.cat((discrete_embeddings, continuous_embeddings), dim = 1)
-        else:
+        elif not args.joint:
             embeddings = continuous_embeddings
 
 
@@ -277,6 +287,9 @@ def validation_coco_flickr30k(
         predict['detected_objects'] = detected_objects
         if selector:
             predict['cpul'] = utilities
+        if args.joint:
+            predict['joint'] = {item.name: {"weight": w, "mix": g}
+                                for item, w, g in zip(group, weights[0].tolist(), gates[0].tolist())}
         predict["split"] = 'val' if 'val_captions' in args.path_of_val_datasets else 'test'
         predict["image_name"] = image_id
         predict["captions"] = captions
@@ -303,7 +316,13 @@ def main(args) -> None:
     clip_hidden_size = 640 if 'RN' in args.clip_model else 512
 
     # loading categories vocabulary for objects
-    if args.cpul_head:
+    if args.joint:
+        if not (args.name_of_datasets == "flickr30k" and args.using_image_features
+                and args.entity_filtering and args.K == 3 and args.k == 5 and args.soft_prompt_first
+                and args.using_hard_prompt and not args.only_hard_prompt and not args.cpul_head):
+            raise ValueError("Joint evaluation requires the Flickr30k IFCap prompt settings")
+        entities_text = texts_embeddings = None
+    elif args.cpul_head:
         if not (args.name_of_datasets == "flickr30k" and args.k == 5 and args.using_hard_prompt
                 and args.soft_prompt_first and not args.only_hard_prompt and not args.entity_filtering):
             raise ValueError("CPUL requires Flickr30k soft-first prompts, k=5, no frequency filter")
@@ -345,8 +364,12 @@ def main(args) -> None:
     # loading model
     tokenizer = AutoTokenizer.from_pretrained(args.language_model)
     model = ClipCaptionModel(args, args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, gpt_type = args.language_model, k=args.k)
-    state = torch.load(args.weight_path, map_location="cpu", weights_only=True)
-    model.load_state_dict(state.get("model", state), strict=bool(args.cpul_head))
+    state = torch.load(args.weight_path, map_location="cpu", weights_only=True, mmap=args.joint)
+    state = state.get("model", state)
+    if args.joint:
+        from joint import attach
+        attach(model, torch.empty_like(state["noun_vectors"]))
+    model.load_state_dict(state, strict=bool(args.cpul_head or args.joint))
     del state
     model.to(device)
     model.eval()
@@ -369,6 +392,7 @@ def main(args) -> None:
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser()
+    parser.add_argument('--joint', action='store_true', help='Load the complete jointly trained student')
     parser.add_argument('--cpul_head', help='CPUL predictor checkpoint for the frozen Flickr30k model')
     parser.add_argument('--cpul_threshold', type=float, help='Fixed validation threshold for test')
     parser.add_argument('--device', default = 'cuda')
