@@ -6,14 +6,14 @@ Nhánh `molab` dùng dữ liệu ảnh đã trích xuất từ [IFCap v1.0](http
 
 Chọn máy Linux x86-64 đã có PyTorch và torchvision hỗ trợ CUDA. Upload file riêng `KLTN_DRIVE_PRIVATE.env` vào `/marimo/` mỗi phiên. File cần có biến `RCLONE_CONFIG_B64` chứa remote `kltnbackup`. Launcher chỉ ghi cấu hình của remote này vào `/marimo/secrets/rclone.conf` với quyền 600.
 
-Chạy khối Bash này trong terminal Molab. Lệnh tự cài môi trường, chuẩn bị dữ liệu, kiểm thử một batch, train 30 epoch, chấm validation, chọn best rồi chấm test và lưu kết quả. Log hiện ngay trong terminal. Bạn có thể dán lại khi mất phiên. Khi nhánh có commit mới, dùng SHA đã in ra trong lần đầu để tiếp tục cùng thí nghiệm.
+Chạy khối Bash này trong terminal Molab. Lệnh tự cài môi trường, chuẩn bị dữ liệu, kiểm thử một batch, train 30 epoch, chấm validation, chọn best rồi chấm test và lưu kết quả. Sau khi hiện PID, cả setup và training chạy ngầm. Terminal tự mở `tail -n 50 -F` cho log chung. Chờ dòng `Background job started` và thông báo tail trước khi nhấn `Ctrl+C` để đóng trình xem. Khi nhánh có commit mới, dùng SHA đã in ra trong lần đầu để tiếp tục cùng thí nghiệm.
 
 ```bash
 (
 set -euo pipefail
 export LC_ALL=C LANG=C
 PROJECT=ifcap REPO=https://github.com/thloc1212/IFCap.git BRANCH=molab
-DS=flickr30k RUN_ID=repro-01
+DS=flickr30k RUN_ID=repro-02
 test -s /marimo/KLTN_DRIVE_PRIVATE.env || { echo "Thiếu KLTN_DRIVE_PRIVATE.env"; exit 1; }
 SHA=$(git ls-remote --exit-code "$REPO" "refs/heads/$BRANCH" | cut -f1)
 echo "$SHA"
@@ -27,9 +27,9 @@ bash tools/molab.sh all "$DS" "$RUN_ID"
 )
 ```
 
-Trong cùng phiên, `Ctrl+C` đóng phần xem log của `all`. Job vẫn chạy nếu phiên Molab còn hoạt động. Dán lại khối trên để nối vào log của job hiện tại. Không chạy cùng mã trên hai máy vì khóa chống chạy trùng chỉ bảo vệ trong một phiên. Khi mở phiên mới, upload lại file env và dán lại lệnh để tiếp tục từ epoch đã xác minh. Nếu đã hoàn tất, launcher bỏ qua train. Muốn train thí nghiệm mới thì đổi `RUN_ID`.
+Trong cùng phiên, `Ctrl+C` chỉ đóng tail của lệnh `all`. Job vẫn chạy khi bạn quay về dấu nhắc. Nếu tắt hẳn phiên Molab, tiến trình nền cũng dừng. Dán lại khối trên để nối vào log của job hiện tại. Không chạy cùng mã trên hai máy vì khóa chống chạy trùng chỉ bảo vệ trong một phiên. Khi mở phiên mới, upload lại file env và dán lại lệnh để tiếp tục từ epoch đã xác minh. Nếu đã hoàn tất, launcher bỏ qua train. Muốn train thí nghiệm mới thì đổi `RUN_ID`.
 
-Log đầy đủ nằm ở `/marimo/ifcap/logs/flickr30k/repro-01.log`. Kết quả lưu tại `kltnbackup:KLTNRUNS/ifcap/runs/flickr30k/repro-01/`. Để chạy COCO với 5 epoch và chấm checkpoint cuối, đổi thành `DS=coco RUN_ID=baseline-01`. NoCaps chỉ dùng để đánh giá.
+Log đầy đủ nằm ở `/marimo/ifcap/logs/flickr30k/repro-02.log`. Kết quả lưu tại `kltnbackup:KLTNRUNS/ifcap/runs/flickr30k/repro-02/`. Để chạy COCO với 5 epoch và chấm checkpoint cuối, đổi thành `DS=coco RUN_ID=baseline-01`. NoCaps chỉ dùng để đánh giá.
 
 Launcher tạo môi trường `.venv-molab`, dùng lại PyTorch và torchvision của máy, cài Transformers 4.45.2 và Java 11. Bản gốc dùng Transformers 4.19.2. Cả ba dataset dùng chung 4,83 GB file tải về và khoảng 4,47 GB sau giải nén. Cần thêm chỗ cho môi trường và checkpoint. Mỗi checkpoint đầy đủ có thể chiếm khoảng 2,1 GB.
 
@@ -42,16 +42,16 @@ Khối trên đã chạy toàn bộ thí nghiệm. Bảng dưới đây dành ch
 | Mục tiêu | Lệnh Bash |
 | --- | --- |
 | Chỉ chuẩn bị môi trường và dữ liệu | `bash tools/molab.sh setup flickr30k` |
-| Kiểm tra best và các epoch đã xác minh | `bash tools/molab.sh status flickr30k repro-01` |
-| Xem riêng log của lệnh all | `tail -n 50 -F /marimo/ifcap/logs/flickr30k/repro-01.log` |
-| Chấm thêm METEOR và SPICE cho best | `bash tools/molab.sh eval flickr30k repro-01 --full` |
-| Chấm một epoch cụ thể | `bash tools/molab.sh eval flickr30k repro-01 --epoch 15` |
+| Kiểm tra best và các epoch đã xác minh | `bash tools/molab.sh status flickr30k repro-02` |
+| Chỉ xem log, không tạo job | `bash tools/molab.sh tail flickr30k repro-02` |
+| Chấm thêm METEOR và SPICE cho best | `bash tools/molab.sh eval flickr30k repro-02 --full` |
+| Chấm một epoch cụ thể | `bash tools/molab.sh eval flickr30k repro-02 --epoch 15` |
 
 Lịch train gốc có 1.812 batch mỗi epoch, tổng cộng 54.360 batch. Sau từng epoch, launcher chấm 1.014 ảnh validation và chọn CIDEr cao nhất. Nếu điểm bằng nhau, giữ epoch sớm hơn. Không dừng sớm. Resume tiếp tục từ checkpoint đầy đủ mới nhất đã xác minh, kể cả khi epoch tốt nhất trước đó có điểm cao hơn.
 
 Tác giả cung cấp retrieval cho test. Riêng validation, launcher dùng ViT-B/32 có sẵn để tìm 7 caption gần nhất trong 145.000 caption train cho từng ảnh, đếm mỗi danh từ tối đa một lần mỗi caption và dùng ngưỡng 3. Đây là cách chọn checkpoint bổ sung của nhánh này. Test vẫn dùng file retrieval và entity gốc, greedy search và 1.000 ảnh test.
 
-Sau khi chốt best, launcher mới chấm test cho best, epoch 15 (mốc tương ứng tên checkpoint gốc `0014`) và epoch 30. Các điểm test không thay đổi lựa chọn best. Tại `kltnbackup:KLTNRUNS/ifcap/runs/flickr30k/repro-01/` có các file sau.
+Sau khi chốt best, launcher mới chấm test cho best, epoch 15 (mốc tương ứng tên checkpoint gốc `0014`) và epoch 30. Các điểm test không thay đổi lựa chọn best. Tại `kltnbackup:KLTNRUNS/ifcap/runs/flickr30k/repro-02/` có các file sau.
 
 - `best.pt` chứa trọng số mô hình tốt nhất để inference. `best.json` ghi epoch, CIDEr validation, lịch sử điểm và tên checkpoint đầy đủ.
 - `validation/epoch-NNN/` chứa caption và điểm validation. `eval/epoch-NNN/flickr30k/` chứa kết quả test.
@@ -67,10 +67,9 @@ Chạy từng lệnh theo nhu cầu. Các lệnh dưới đây giả định ter
 | Chấm caption có sẵn của tác giả | `bash tools/molab.sh score coco` |
 | Sinh thử một caption bằng checkpoint gốc | `bash tools/molab.sh eval coco --debug` |
 | Sinh lại toàn bộ caption và chấm bằng checkpoint gốc | `bash tools/molab.sh eval coco --full` |
-| Train mới với một mã riêng | `bash tools/molab.sh run coco baseline-01` |
-| Tiếp tục sau khi chạy lại setup cùng SHA | `bash tools/molab.sh resume coco baseline-01` |
+| Chạy nền hoặc tiếp tục và tự mở tail | `bash tools/molab.sh all coco baseline-01` |
 | Kiểm tra các epoch đã đồng bộ | `bash tools/molab.sh status coco baseline-01` |
-| Xem log trong terminal khác | `bash tools/molab.sh logs coco baseline-01` |
+| Chỉ xem log của lệnh all | `bash tools/molab.sh tail coco baseline-01` |
 | Chấm checkpoint sau 5 epoch của mình | `bash tools/molab.sh eval coco baseline-01 --epoch 5 --full` |
 | Chấm model COCO của mình trên NoCaps | `bash tools/molab.sh eval nocaps baseline-01 --full` |
 
@@ -89,7 +88,7 @@ NoCaps chỉ dùng để đánh giá. Với run ID và không có `--epoch`, l�
 Train giữ batch 80, LR 2e-5, seed 30, AMP và k bằng 5. Launcher thử một batch trong tiến trình riêng trước khi train. Mỗi epoch ghi model, optimizer, scheduler, AMP, trạng thái ngẫu nhiên và loss. Chỉ checkpoint có marker sau khi sao lưu và kiểm tra mới được chọn để resume. Nếu bị ngắt giữa epoch, phần dở của epoch đó sẽ chạy lại. Run hoàn tất được bỏ qua. Dùng ID khác khi đổi code hoặc cấu hình và tránh chạy cùng ID trên hai máy.
 
 - Drive lưu các epoch đã kiểm tra, SHA, tham số, phiên bản thư viện, log và kết quả eval của run tại `kltnbackup:KLTNRUNS/ifcap/runs/<dataset>/<run_id>/`.
-- Ổ tạm Molab giữ checkpoint gần nhất trong quá trình train. Xem log COCO bằng `tail -n 50 -F /marimo/ifcap/runs/coco/baseline-01/train.log`.
+- Ổ tạm Molab giữ checkpoint gần nhất trong quá trình train. Log chung COCO của lệnh all nằm tại `/marimo/ifcap/logs/coco/baseline-01.log`.
 - Có thể kiểm tra cơ chế resume trên CPU bằng `python tools/test_resume.py` trong môi trường đã có torch và numpy.
 
 Các script gốc trong [scripts](scripts/) vẫn dùng cấu trúc thư mục của upstream. Launcher dùng thư mục dữ liệu riêng ngoài Git.

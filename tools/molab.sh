@@ -8,6 +8,9 @@ cmd=${1:-help}
 if [[ $cmd == all ]]; then
     shift
     exec python3 -u tools/launch.py "$@"
+elif [[ $cmd == tail ]]; then
+    shift
+    exec python3 -u tools/launch.py --tail-only "$@"
 fi
 # Molab can omit the script directory from sys.path (Python safe path).
 # Use absolute paths so train, evaluation and checkpoint workers can change cwd.
@@ -33,7 +36,8 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" src/main.py --help >/dev/null
     "$py" src/validation.py --help >/dev/null
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
-    echo "One command with live logs: bash tools/molab.sh all flickr30k repro-01"
+    echo "Background run + tail: bash tools/molab.sh all flickr30k repro-02"
+    echo "View the session log only: bash tools/molab.sh tail flickr30k repro-02"
     exec python3 tools/molab.py --help
 elif [[ ! -x "$venv/bin/python" ]]; then
     echo "Run bash tools/molab.sh setup coco in this checkout first." >&2

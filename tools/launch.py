@@ -1,10 +1,10 @@
-"""Start one Molab job per dataset/run ID and follow it from this terminal."""
+"""Detach one Molab job per dataset/run ID. Only tail runs in the foreground."""
 import argparse
-from collections import deque
 import fcntl
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -18,47 +18,69 @@ def acquire(lock):
         return False
 
 
-def follow(command, log):
+def follow(command, log, *, tail_only=False):
+    if not shutil.which("tail"):
+        raise SystemExit("GNU tail is required for live logs.")
+    if tail_only and not log.is_file():
+        raise SystemExit(f"No session log yet: {log}")
     log.parent.mkdir(parents=True, exist_ok=True)
     process = None
     print("Live log:", log, flush=True)
-    with log.with_suffix(".lock").open("a") as lock, log.open("a+b") as output:
-        if acquire(lock):
-            print("Starting job. Ctrl+C stops only the log viewer.", flush=True)
-            offset = output.seek(0, os.SEEK_END)
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
-                                       stderr=subprocess.STDOUT, start_new_session=True,
-                                       pass_fds=(lock.fileno(),))
-        else:
-            print("Job already running. Following its log.", flush=True)
-    # Only the worker holds the lock now, even if the viewer closes.
-    with log.open("rb") as reader, log.with_suffix(".lock").open("a") as probe:
-        if process:
-            reader.seek(offset)
-        else:
-            sys.stdout.buffer.writelines(deque(reader, maxlen=50))
-            sys.stdout.buffer.flush()
-        while True:
-            done = process.poll() is not None if process else acquire(probe)
-            while block := reader.read(65536):
-                sys.stdout.buffer.write(block)
-                sys.stdout.buffer.flush()
-            if done:
-                return process.returncode if process else 0
-            time.sleep(0.4)
+    lock_path = log.with_suffix(".lock")
+    with lock_path.open("a") as lock:
+        if not tail_only and acquire(lock):
+            with log.open("ab") as output:
+                output.write(time.strftime("\n--- IFCap %Y-%m-%d %H:%M:%S UTC ---\n", time.gmtime()).encode())
+                output.flush()
+                process = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                    start_new_session=True, pass_fds=(lock.fileno(),),
+                )
+            print(f"Background job started (PID {process.pid}).", flush=True)
+        elif not tail_only:
+            print("Job already running. Reattaching to its log.", flush=True)
+
+    # The worker holds the lock after the launcher closes its descriptor.
+    # Ctrl+C goes to the viewer's process group, never the detached job.
+    print("tail -n 50 -F | Ctrl+C stops only this viewer.", flush=True)
+    args = ["tail", "-n", "50", "-F", "-s", "0.2"]
+    if process:
+        args.append(f"--pid={process.pid}")
+    viewer = subprocess.Popen([*args, str(log)])
+    try:
+        with lock_path.open("a") as probe:
+            while viewer.poll() is None:
+                if process is not None:
+                    # Reap the child so GNU tail sees its PID disappear and drains the file.
+                    process.poll()
+                elif acquire(probe):
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+                    # Another terminal started this worker. Its PID may no longer be
+                    # available, so wait for the last tail poll after its lock releases.
+                    time.sleep(0.5)
+                    return 0
+                time.sleep(0.2)
+        if process is not None and process.poll() is not None:
+            return process.returncode
+        return viewer.returncode
+    finally:
+        if viewer.poll() is None:
+            viewer.terminate()
+            viewer.wait()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset", choices=("flickr30k", "coco"))
     parser.add_argument("run_id")
+    parser.add_argument("--tail-only", action="store_true", help="Show logs without starting any job")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", args.run_id):
         parser.error("Invalid run ID")
     log = Path(os.environ["IFCAP_HOME"]) / "logs" / args.dataset / (args.run_id + ".log")
     command = ["bash", str(Path(__file__).with_name("molab.sh")), "auto", args.dataset, args.run_id]
     try:
-        return follow(command, log)
+        return follow(command, log, tail_only=args.tail_only)
     except KeyboardInterrupt:
         print("\nViewer stopped. Run the same command to reattach or resume.")
         return 0

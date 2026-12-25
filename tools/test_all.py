@@ -100,18 +100,52 @@ class AllTests(unittest.TestCase):
         command = [sys.executable, viewer, "flickr30k", "repro-01"]
         env = dict(os.environ, IFCAP_HOME=str(self.base))
         started = self.base / "invocations"
-        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as first:
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True,
+                              start_new_session=True) as first:
             for _ in range(100):
                 if started.exists():
                     break
                 time.sleep(0.02)
             self.assertTrue(started.exists())
-            first.send_signal(signal.SIGINT)
-            first.communicate(timeout=4)
+            # A terminal sends SIGINT to the entire foreground process group.
+            os.killpg(first.pid, signal.SIGINT)
+            text, _ = first.communicate(timeout=4)
+            self.assertIn("Background job started", text)
+            self.assertIn("tail -n 50 -F", text)
         second = subprocess.check_output(command, env=env, text=True, timeout=6)
         self.assertIn("already running", second)
         self.assertIn("done", second)
         self.assertEqual(started.read_text(), "auto flickr30k repro-01\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses GNU tail")
+    def test_tail_only_never_starts_worker(self):
+        command = [sys.executable, Path(__file__).with_name("launch.py"),
+                   "--tail-only", "flickr30k", "repro-02"]
+        env = dict(os.environ, IFCAP_HOME=str(self.base))
+        log = self.base / "logs/flickr30k/repro-02.log"
+        missing = subprocess.run(command, env=env, capture_output=True, text=True, timeout=4)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertFalse(log.exists())
+        log.parent.mkdir(parents=True)
+        log.write_text("".join(f"line-{n:03d}\n" for n in range(65)))
+        text = subprocess.check_output(command, env=env, text=True, timeout=4)
+        self.assertNotIn("line-014", text)
+        self.assertIn("line-015", text)
+        self.assertIn("line-064", text)
+        self.assertNotIn("Background job started", text)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses GNU tail")
+    def test_tail_drains_worker_failure(self):
+        import shutil
+
+        viewer = self.base / "launch.py"
+        shutil.copyfile(Path(__file__).with_name("launch.py"), viewer)
+        (self.base / "molab.sh").write_text('echo "setup failed" >&2\nexit 17\n')
+        result = subprocess.run([sys.executable, viewer, "flickr30k", "repro-02"],
+                                env=dict(os.environ, IFCAP_HOME=str(self.base)),
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 17)
+        self.assertIn("setup failed", result.stdout)
 
 
 if __name__ == "__main__":
