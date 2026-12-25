@@ -1,0 +1,15 @@
+# Reuse Molab's torch and torchvision. No CUDA packages in this file.
+setuptools>=70,<81
+wheel
+packaging
+ftfy
+regex
+tqdm
+pillow>=10
+numpy>=1.24,<2.3
+pandas>=2,<3
+nltk>=3.9,<4
+transformers==4.45.2
+huggingface-hub>=0.26,<1
+jdk4py==11.0.13.1
+ipdb==0.13.13

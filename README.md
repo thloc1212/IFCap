@@ -1,6 +1,9 @@
 # IFCap
 IFCap: Image-like Retrieval and Frequency-based Entity Filtering for Zero-shot Captioning, EMNLP2024
 
+**Molab** · [Hướng dẫn chạy COCO, Flickr30k và NoCaps trên nhánh này](MOLAB.md).
+The optional launcher uses the released image features and keeps the host CUDA PyTorch.
+
 ![poster_emnlp](https://github.com/user-attachments/assets/05bd3d10-627e-4e5f-84ed-0df12e172784)
 
 ---

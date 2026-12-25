@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+export LC_ALL=C LANG=C PYTHONUTF8=1 PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+export IFCAP_HOME="${IFCAP_HOME:-/marimo/ifcap}"
+export RCLONE_CONFIG=/marimo/secrets/rclone.conf
+export PATH="$IFCAP_HOME/bin:$PATH"
+venv="$PWD/.venv-molab"
+cmd=${1:-help}
+if [[ $cmd == setup ]]; then
+    python3 tools/bootstrap.py
+    python3 -c 'import torch, torchvision; assert torch.cuda.is_available(), "Choose a GPU runtime in Molab"; print("Base PyTorch",torch.__version__,torch.cuda.get_device_name(0))'
+    if [[ ! -x "$venv/bin/python" ]]; then
+        python3 -m venv --system-site-packages "$venv" || uv venv --seed --system-site-packages --python "$(command -v python3)" "$venv"
+    fi
+    py="$venv/bin/python"
+    "$py" -m pip --version >/dev/null || uv pip install --python "$py" pip
+    "$py" -c 'import torch, torchvision; print("torch=="+torch.__version__); print("torchvision=="+torchvision.__version__)' > "$venv/gpu.txt"
+    "$py" -m pip install --disable-pip-version-check -c "$venv/gpu.txt" -r tools/requirements-molab.txt
+    "$py" -m pip install --no-deps --no-build-isolation "clip @ git+https://github.com/openai/CLIP.git@a9b1bf5920416aaeaec965c25dd9e8f98c864f16"
+    "$py" -c 'import torch, torchvision, clip, pandas, transformers; from transformers import AdamW; assert torch.cuda.is_available(); print(torch.__version__,transformers.__version__)'
+elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
+    exec python3 tools/molab.py --help
+elif [[ ! -x "$venv/bin/python" ]]; then
+    echo "Run bash tools/molab.sh setup coco in this checkout first." >&2
+    exit 1
+fi
+export PATH="$venv/bin:$PATH"
+JAVA_HOME="$(python -c 'from jdk4py import JAVA_HOME; print(JAVA_HOME)')"
+export JAVA_HOME
+export PATH="$JAVA_HOME/bin:$PATH"
+exec python tools/molab.py "$@"

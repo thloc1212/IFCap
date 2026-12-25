@@ -1,0 +1,259 @@
+"""IFCap on a disposable GPU instance. Run via tools/molab.sh."""
+import argparse
+from importlib import metadata
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from assets import DATA, HOME, LOCAL, MODELS, REMOTE, ROOT, digest, prepare, publish, rc
+
+EPOCHS = {"coco": 5, "flickr30k": 30}
+DEVICE = os.environ.get("IFCAP_DEVICE", "cuda:0")
+RUNS = HOME / "runs"
+
+
+def write_json(path, content):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(content, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def revision():
+    return subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
+
+
+def remote_dir(run):
+    return REMOTE + "/runs/" + run.relative_to(RUNS).as_posix()
+
+
+def listing(run):
+    if LOCAL:
+        return {p.name for p in run.glob("*") if p.is_file()}
+    parent = remote_dir(run.parent)
+    rc("mkdir", parent)
+    if run.name + "/" not in rc("lsf", parent, "--dirs-only").splitlines():
+        return set()
+    return set(rc("lsf", remote_dir(run), "--files-only").splitlines())
+
+
+def push(run, *names):
+    publish(run, remote_dir(run), names)
+
+
+def fetch(run, name, expected=None):
+    path = run / name
+    run.mkdir(parents=True, exist_ok=True)
+    if not LOCAL and not (expected and path.exists() and digest(path) == expected):
+        tmp = run / (name + ".download")
+        rc("copyto", remote_dir(run) + "/" + name, str(tmp), "--ignore-times")
+        if expected and digest(tmp) != expected:
+            raise SystemExit("Failed SHA-256 verification: " + name)
+        os.replace(tmp, path)
+    if not path.is_file() or (expected and digest(path) != expected):
+        raise SystemExit("Invalid or missing file: " + name)
+    return path
+
+
+def verified_epochs(names):
+    return sorted(n[:9] for n in names if re.fullmatch(r"epoch-\d{3}\.ok", n)
+                  and n[:9] + ".pt" in names and n[:9] + ".json" in names)
+
+
+def restore(run, names, epoch=None):
+    verified = verified_epochs(names)
+    stem = f"epoch-{epoch:03d}" if epoch else (verified[-1] if verified else None)
+    if stem not in verified:
+        raise SystemExit("No matching verified epoch")
+    checksum = fetch(run, stem + ".ok").read_text().strip()
+    if not re.fullmatch("[a-f0-9]{64}", checksum):
+        raise SystemExit("Bad checkpoint marker")
+    return fetch(run, stem + ".pt", checksum)
+
+
+def sync_epoch(path):
+    run = path.parent
+    if run.parent.parent != RUNS or not re.fullmatch(r"epoch-\d{3}\.pt", path.name):
+        raise SystemExit("Invalid checkpoint path")
+    marker = path.with_suffix(".ok")
+    checksum = digest(path)
+    push(run, path.name, path.with_suffix(".json").name, "train.log", "config.json", "versions.txt")
+    marker.write_text(checksum + "\n", encoding="ascii")
+    push(run, marker.name)
+    print("Checkpoint verified:", path.name, flush=True)
+    # Drive keeps every epoch, the disposable GPU disk only needs the latest.
+    if not LOCAL:
+        previous = run / f"epoch-{int(path.stem[-3:]) - 1:03d}.pt"
+        if previous.is_file() and previous.with_suffix(".ok").is_file():
+            previous.unlink()
+
+
+def training_flags(ds):
+    return [
+        "--bs", "80", "--epochs", str(EPOCHS[ds]), "--device", DEVICE, "--lr", "0.00002",
+        "--random_mask", "--prob_of_random_mask", "0.4", "--clip_model", "ViT-B/32",
+        "--language_model", str(MODELS / "gpt2"), "--using_hard_prompt", "--soft_prompt_first",
+        "--prefix", "coco" if ds == "coco" else "flickr", "--use_amp", "--num_workers", "4",
+        "--k", "5", "--using_clip_features", "--random_seed", "30",
+        "--path_of_datasets", f"annotations/{ds}/{ds}_texts_features_ViT-B32.pickle",
+        "--rt_path", f"annotations/{ds}/{ds}_train_seed30_var0.04.json",
+    ]
+
+
+def execute(script, flags, log=None):
+    cmd = [sys.executable, "-u", str(ROOT / "src" / script), *flags]
+    subprocess.run(cmd, cwd=DATA, stdout=log, stderr=subprocess.STDOUT, check=True)
+
+
+def train(ds, run, resume):
+    names = listing(run)
+    if "COMPLETE.json" in names:
+        print("Already completed:", run.name)
+        return
+    flags = training_flags(ds)
+    config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "flags": flags}
+    run.mkdir(parents=True, exist_ok=True)
+    extra = ["--state_dir", str(run), "--out_dir", str(run)]
+    if resume:
+        if "config.json" not in names:
+            raise SystemExit("Unknown run. Use run to start a new ID.")
+        previous = json.loads(fetch(run, "config.json").read_bytes())
+        if previous != config:
+            raise SystemExit(f"Use the original settings and checkout {previous['sha']}")
+        fetch(run, "versions.txt")
+        if "train.log" in names:
+            fetch(run, "train.log")
+        if verified_epochs(names):
+            extra += ["--resume_state", str(restore(run, names))]
+    else:
+        if names or any(run.iterdir()):
+            raise SystemExit("Run ID in use. Use resume or choose a new ID.")
+        versions = sorted(f"{p.name}=={p.version}" for p in metadata.distributions() if p.name)
+        (run / "versions.txt").write_text("\n".join(versions) + "\n", encoding="utf-8")
+        write_json(run / "config.json", config)
+        push(run, "config.json", "versions.txt")
+    log = run / "train.log"
+    print("Training log:", log, flush=True)
+    with log.open("a", encoding="utf-8") as output:
+        execute("main.py", [*flags, "--out_dir", str(run), "--smoke"], output)
+        print("Smoke batch passed. Starting training.", flush=True)
+        execute("main.py", flags + extra, output)
+    last = f"epoch-{EPOCHS[ds]:03d}"
+    if last not in verified_epochs(listing(run)):
+        raise SystemExit("Final checkpoint has not been verified")
+    push(run, "train.log")
+    write_json(run / "COMPLETE.json", {"epoch": EPOCHS[ds], "sha": config["sha"]})
+    push(run, "COMPLETE.json")
+    print("Completed", run.name)
+
+
+# Evaluation settings from the image scripts in the v1.0 README.
+RELEASE = {
+    "coco": ("train_coco/coco-indomain-004.pt", "COCO-indomain"),
+    "flickr30k": ("train_flickr30k/flickr-indomain-0014.pt", "FLICKR-indomain"),
+    "nocaps": ("train_coco/coco-indomain-005.pt", "overall"),
+}
+
+
+def validation_flags(ds, checkpoint, out):
+    split = "nocaps_corpus" if ds == "nocaps" else "test_captions"
+    retrieval = {"coco": "coco_image_coco_9", "flickr30k": "flickr30k_image_flickr30k_7",
+                 "nocaps": "coco_image_nocaps_7"}[ds]
+    flags = [
+        "--device", DEVICE, "--clip_model", "ViT-B/32", "--language_model", str(MODELS / "gpt2"),
+        "--name_of_datasets", ds, "--weight_path", str(checkpoint), "--out_path", str(out),
+        "--path_of_val_datasets", f"annotations/{ds}/{split}.json", "--using_image_features",
+        "--name_of_entities_text", "coco_entities" if ds == "coco" else "vinvl_vgoi_entities",
+        "--threshold", {"coco": "0.4", "flickr30k": "0.3", "nocaps": "0.2"}[ds],
+        "--retrieved_info", "caption_" + retrieval + ".json", "--k", "5",
+        "--prompt_ensemble", "--using_hard_prompt", "--soft_prompt_first",
+    ]
+    if ds != "nocaps":
+        flags += ["--entity_filtering", "--K", "5" if ds == "coco" else "3"]
+    if ds == "flickr30k":
+        flags.append("--using_greedy_search")
+    return flags
+
+
+def evaluate(args, run):
+    ds = args.dataset
+    weight, prefix = RELEASE[ds]
+    checkpoint = DATA / "checkpoints" / weight
+    if args.command == "score":
+        pred, = (DATA / "inference_result").rglob(prefix + "_generated_captions.json")
+        out = HOME / "scores" / ds
+    else:
+        if args.run_id:
+            checkpoint = restore(run, listing(run), args.epoch)
+            out = run / "eval" / checkpoint.stem / ds
+        else:
+            out = HOME / "baseline" / ds / revision()
+        if args.debug:
+            out = out / "one-image"
+        out.mkdir(parents=True, exist_ok=True)
+        flags = validation_flags(ds, checkpoint, out)
+        if args.debug:
+            flags.append("--debug")
+        write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
+        execute("validation.py", flags)
+        pred = out / (("overall" if ds == "nocaps" else ds) + "_generated_captions.json")
+        if args.debug:
+            print("One-image prediction:", pred)
+            return
+        if args.run_id:
+            push(out, "eval-config.json", *[p.name for p in out.glob("*_generated_captions.json")])
+    out.mkdir(parents=True, exist_ok=True)
+    metrics = out / ("metrics.json" if args.full else "metrics-fast.json")
+    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics),
+                    *(["--full"] if args.full else [])], cwd=DATA, check=True)
+    if args.run_id:
+        push(out, metrics.name)
+    print("Metrics:", metrics)
+
+
+def main():
+    os.environ.update(HF_HUB_OFFLINE="1", IFCAP_CLIP_DIR=str(MODELS))
+    if len(sys.argv) == 3 and sys.argv[1] == "sync-epoch":
+        sync_epoch(Path(sys.argv[2]).resolve())
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["setup", "run", "resume", "status", "logs", "eval", "score"])
+    parser.add_argument("dataset", choices=RELEASE)
+    parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
+    parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
+    parser.add_argument("--epoch", type=int, help="Select a completed epoch, numbered from 1")
+    parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
+    args = parser.parse_args()
+    cmd, ds = args.command, args.dataset
+    if args.run_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", args.run_id):
+        parser.error("Use letters, digits, underscores and hyphens for the run ID.")
+    if cmd in ("setup", "score") and args.run_id:
+        parser.error("This command takes only the dataset.")
+    if cmd in ("run", "resume", "status", "logs") and (not args.run_id or ds == "nocaps"):
+        parser.error("Provide coco or flickr30k and a run ID. NoCaps is evaluation only.")
+    if args.epoch is not None and (cmd != "eval" or not args.run_id or args.epoch < 1):
+        parser.error("--epoch requires eval with a run ID and a positive epoch number.")
+    if cmd == "setup":
+        prepare()
+        return
+    run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
+    if cmd == "status":
+        names = listing(run)
+        print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
+    elif cmd == "logs":
+        log = run / "train.log"
+        if not log.exists():
+            fetch(run, "train.log")
+        os.execlp("tail", "tail", "-n", "50", "-F", str(log))
+    elif not (DATA / "inference_result").is_dir():
+        parser.error("Run setup first.")
+    elif cmd in ("eval", "score"):
+        evaluate(args, run)
+    else:
+        train(ds, run, cmd == "resume")
+
+
+if __name__ == "__main__":
+    main()

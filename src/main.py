@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 from CaptionsDataset import CaptionsDataset
 from ClipCap import ClipCaptionModel, ClipCaptionPrefix
 from transformers import AdamW, get_linear_schedule_with_warmup
+from training_state import restore_epoch, save_epoch
 
 def set_seed(seed: int) -> None:
     random.seed(seed)
@@ -52,13 +53,21 @@ def train(
     dataloader = DataLoader(datasets, batch_size = batch_size, shuffle = True, drop_last = True, num_workers=args.num_workers, collate_fn=collate)
     tokenizer = dataloader.dataset.tokenizer
     schedular = get_linear_schedule_with_warmup(optimizer, num_warmup_steps = warmup_steps, num_training_steps = epochs * len(dataloader))
-    scaler = torch.cuda.amp.GradScaler(enabled = args.use_amp)
-    for epoch in range(epochs):
+    amp = args.use_amp and torch.device(device).type == "cuda"
+    scaler = torch.cuda.amp.GradScaler(enabled=amp)
+    start_epoch = 0
+    if args.resume_state:
+        start_epoch = restore_epoch(args.resume_state, model, optimizer, schedular, scaler)
+        print(f"Restored {start_epoch} completed epochs")
+    if not len(dataloader):
+        raise ValueError("Empty training loader")
+    for epoch in range(start_epoch, epochs):
         # visualization
         sys.stdout.flush()
         print(f">>> Training epoch {epoch}")
-        progress = tqdm(total = len(dataloader), desc = output_prefix)
+        progress = tqdm(total=len(dataloader), desc=output_prefix, disable=not sys.stderr.isatty())
         train_loss_sum = 0
+        epoch_loss = 0.0
         # training
         for idx, (captions_clip, captions_gpt_tokens, captions_tokens_for_loss, masks, hard_prompts_length, rt_feat) in enumerate(dataloader):
             model.zero_grad()
@@ -74,7 +83,9 @@ def train(
             continuous_prefix = noise_injection(continuous_prefix, variance = args.noise_variance, device = args.device)
             captions_gpt_tokens, captions_tokens_for_loss, masks, rt_feat = captions_gpt_tokens.to(device), captions_tokens_for_loss.to(device), masks.to(device), rt_feat.to(device)
 
-            with torch.cuda.amp.autocast(enabled = args.use_amp):                
+            if not amp:
+                rt_feat = rt_feat.float()
+            with torch.cuda.amp.autocast(enabled=amp):
                 if args.using_hard_prompt:
                     outputs = model(continuous_prefix, captions_gpt_tokens, hard_prompts_length, masks, rt_feat)
                     logits = outputs.logits # (batch_size, max_length, vocab_size)
@@ -84,20 +95,32 @@ def train(
             captions_tokens_for_loss = captions_tokens_for_loss.masked_fill(captions_tokens_for_loss == tokenizer.eos_token_id, 0)
 
             loss = nnf.cross_entropy(logits.reshape(-1, logits.shape[-1]), captions_tokens_for_loss.flatten(), ignore_index = 0)
+            if args.smoke and not torch.isfinite(loss):
+                raise ValueError("Non-finite loss on smoke batch")
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
             schedular.step()
             optimizer.zero_grad()
+            if args.smoke:
+                print(f"Smoke batch OK: loss={loss.item():.5f}, batch={len(captions_clip)}")
+                progress.close()
+                return
             progress.set_postfix({"loss": loss.item()})
             progress.update()
             train_loss_sum += loss.item()
+            epoch_loss += loss.item()
             log_iters = len(dataloader)//5 if len(dataloader) > 5 else len(dataloader)
             if (idx + 1) % (log_iters) == 0:
                 print('epoch {}, iter {}, average train loss: {}'.format(epoch, idx, train_loss_sum / log_iters))
                 train_loss_sum = 0
-                torch.save(model.state_dict(), os.path.join(output_dir, f"{output_prefix}_latest.pt"))
+                if not args.state_dir:
+                    torch.save(model.state_dict(), os.path.join(output_dir, f"{output_prefix}_latest.pt"))
         progress.close()
+        if args.state_dir:
+            save_epoch(args.state_dir, epoch + 1, epoch_loss / len(dataloader),
+                       model, optimizer, schedular, scaler)
+            continue
         if (epoch+1) % args.save_every == 0 or epoch == epochs - 1:
             ckpt_path = os.path.join(output_dir, f"{output_prefix}-00{epoch}.pt")
             torch.save(model.state_dict(), ckpt_path)
@@ -128,6 +151,9 @@ def main():
     parser.add_argument('--soft_prompt_first', action = 'store_true', default = True, help = 'True -> soft prompt first, i.e., soft prompt + hard prompt')
     parser.add_argument('--only_hard_prompt', action = 'store_true', default = False, help = 'True -> do not use soft prompts in this case')
     parser.add_argument('--debug', action = 'store_true', default = False, help = 'debug = True means using a smaller dataloader')
+    parser.add_argument('--smoke', action='store_true', help='Run one isolated training batch without saving')
+    parser.add_argument('--state_dir', help='Optional Molab run directory for full epoch checkpoints')
+    parser.add_argument('--resume_state', help='Restore a full training checkpoint')
     parser.add_argument('--few_shot_ratio', type = float, default = 1.0, help = 'measuring the low-data setting')
     parser.add_argument('--save_every', type = int, default = 1, help = 'save weights every n epochs')
     parser.add_argument('--prefix', default = 'coco_prefix', help = 'prefix name for saved weights')
@@ -145,6 +171,8 @@ def main():
     parser.add_argument('--rt_path', default='./annotations/coco/coco_train_seed30_var0.04.json')
 
     args = parser.parse_args()
+    if args.smoke:
+        args.debug = True
 
 
     print(f'args: {vars(args)}')

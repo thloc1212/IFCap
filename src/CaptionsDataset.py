@@ -42,6 +42,8 @@ class CaptionsDataset(Dataset):
         #   torch.tensor (size = (clip_hidden_size, ))], ...]
         with open(path_of_datasets, 'rb') as infile: # loading datasets
             captions_with_entities = pickle.load(infile)
+        # Retrieval neighbors can be outside a small smoke/few-shot subset.
+        cap_feat = {c.rstrip(): f for e, c, f in captions_with_entities} if self.using_clip_features else {}
 
         # low-data settings
         if args.few_shot_ratio < 1.0:
@@ -68,8 +70,6 @@ class CaptionsDataset(Dataset):
             rt_caps[key] = rt_caps[key][:args.k]
         self.rt_captions = []
 
-        cap_feat = {c.rstrip():f for e, c, f in captions_with_entities}
-
         for caption_with_entities in captions_with_entities:
             if self.using_clip_features:
                 temp_detected_entities, temp_caption, temp_clip_features = caption_with_entities
@@ -85,7 +85,8 @@ class CaptionsDataset(Dataset):
 
 
         self.captions_lm_lengths = torch.tensor(captions_lm_lengths, dtype = torch.float32)
-        self.max_length_per_caption = min(int(self.captions_lm_lengths.mean() + 10 * self.captions_lm_lengths.std()), int(self.captions_lm_lengths.max()))
+        spread = self.captions_lm_lengths.std() if len(captions_lm_lengths) > 1 else 0
+        self.max_length_per_caption = min(int(self.captions_lm_lengths.mean() + 10 * spread), int(self.captions_lm_lengths.max()))
         self.args = args
         self.tokenizer = tokenizer
         self.stopwords = load_stopwords()

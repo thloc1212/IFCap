@@ -40,6 +40,9 @@ def validation_nocaps(
     with open(f'annotations/retrieved_sentences/{args.retrieved_info}', 'r') as f:
         eval_rt = json.load(f)
 
+    if args.debug and args.using_image_features:
+        annotations = annotations[:1]
+        eval_rt = {annotations[0][0]: eval_rt[annotations[0][0]]}
     test_rt_id = [k for k, v in eval_rt.items()]
     test_rt_caps = [i for k, v in eval_rt.items() for i in v[:args.k]]
 
@@ -166,6 +169,9 @@ def validation_coco_flickr30k(
     with open(f'annotations/retrieved_sentences/{args.retrieved_info}', 'r') as f:
         eval_rt = json.load(f)
 
+    if args.debug and args.using_image_features:
+        annotations = annotations[:1]
+        eval_rt = {annotations[0][0]: eval_rt[annotations[0][0]]}
     test_rt_id = [l[0] for l in annotations]
     test_rt_caps = [i for _, caps in eval_rt.items() for i in caps[:args.k]]
 
@@ -300,9 +306,12 @@ def main(args) -> None:
     # loading model
     tokenizer = AutoTokenizer.from_pretrained(args.language_model)
     model = ClipCaptionModel(args, args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, gpt_type = args.language_model, k=args.k)
-    model.load_state_dict(torch.load(args.weight_path, map_location = device), strict=False)
+    state = torch.load(args.weight_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(state.get("model", state), strict=False)
+    del state
     model.to(device)
-    encoder, preprocess = clip.load(args.clip_model, device=device)
+    model.eval()
+    encoder, preprocess = clip.load(args.clip_model, device=device, download_root=os.getenv("IFCAP_CLIP_DIR"))
     if not args.using_image_features:
         inpath = args.path_of_val_datasets
     else:
