@@ -77,6 +77,35 @@ class AllTests(unittest.TestCase):
                 self.auto()
             train.assert_not_called()
 
+    def test_cpul_auto_restarts_from_verified_checkpoint(self):
+        self.run_dir = self.run_dir.with_name("cpul-01")
+        calls = []
+
+        def worker(script, flags, output):
+            self.assertEqual(script, "cpul_train.py")
+            self.assertNotIn("--random_mask", flags)
+            calls.append(flags)
+            if "--smoke" in flags:
+                return
+            if "--resume_state" not in flags:
+                self.checkpoint(1)
+                raise RuntimeError("interrupted")
+            self.checkpoint(20)
+
+        with patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", "cpul-01", "--cpul"]), \
+                patch.object(molab, "revision", return_value="fake"), patch.dict(os.environ), \
+                patch.object(molab, "frozen_base", return_value=self.base / "best.pt"), \
+                patch.object(molab, "setup_data"), patch.object(molab, "execute", side_effect=worker), \
+                patch.object(molab, "validate_flickr"), patch.object(molab, "compare_flickr") as compare:
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                molab.main()
+            molab.main()
+            molab.main()
+            self.assertTrue(molab.is_cpul(self.run_dir))
+            self.assertEqual(len(calls), 4)
+            self.assertIn(str(self.run_dir / "epoch-001.pt"), calls[-1])
+            compare.assert_called_once_with(self.run_dir)
+
     def test_log_and_failure(self):
         log, terminal = io.StringIO(), io.StringIO()
         script = self.base / "fail.py"
@@ -97,7 +126,7 @@ class AllTests(unittest.TestCase):
         shutil.copyfile(Path(__file__).with_name("launch.py"), viewer)
         (self.base / "molab.sh").write_text(
             'echo "$@" >> "$IFCAP_HOME/invocations"\necho one\nsleep 2\necho done\n')
-        command = [sys.executable, viewer, "flickr30k", "repro-01"]
+        command = [sys.executable, viewer, "flickr30k", "cpul-01", "--cpul"]
         env = dict(os.environ, IFCAP_HOME=str(self.base))
         started = self.base / "invocations"
         with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True,
@@ -115,7 +144,7 @@ class AllTests(unittest.TestCase):
         second = subprocess.check_output(command, env=env, text=True, timeout=6)
         self.assertIn("already running", second)
         self.assertIn("done", second)
-        self.assertEqual(started.read_text(), "auto flickr30k repro-01\n")
+        self.assertEqual(started.read_text(), "auto flickr30k cpul-01 --cpul\n")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses GNU tail")
     def test_tail_only_never_starts_worker(self):

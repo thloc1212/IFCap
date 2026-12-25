@@ -18,6 +18,25 @@ WARMUP = {"coco": 5000, "flickr30k": round(5000 * (145000 // BATCH_SIZE["flickr3
                                         * EPOCHS["flickr30k"] / ((145000 // 80) * 30))}
 DEVICE = os.environ.get("IFCAP_DEVICE", "cuda:0")
 RUNS = HOME / "runs"
+CPUL_BASE = {"run": "repro-02", "epoch": 17,
+             "sha256": "c795c5163c393325a3575f3c4e5f9d3530c2525888ec3c7a7bc5fb80d70a7931"}
+
+
+def frozen_base():
+    return fetch(RUNS / "flickr30k" / CPUL_BASE["run"], "best.pt", CPUL_BASE["sha256"])
+
+
+def cpul_flags():
+    return ["--device", DEVICE, "--base", str(frozen_base()),
+            "--language_model", str(MODELS / "gpt2"),
+            "--rt_path", "annotations/flickr30k/flickr30k_train_seed30_var0.04.json",
+            "--bs", str(BATCH_SIZE["flickr30k"]), "--epochs", str(EPOCHS["flickr30k"]),
+            "--lr", "0.0003", "--label_batch", "64"]
+
+
+def is_cpul(run):
+    path = run / "config.json"
+    return path.is_file() and "cpul" in json.loads(path.read_bytes())
 
 
 def write_json(path, content):
@@ -138,7 +157,7 @@ def setup_data(ds):
         flickr_val.build()
 
 
-def train(ds, run, resume):
+def train(ds, run, resume, cpul=False):
     automatic = resume is None
     names = listing(run)
     print("Results:", run if LOCAL else remote_dir(run), flush=True)
@@ -153,15 +172,22 @@ def train(ds, run, resume):
             raise SystemExit("Incomplete run metadata. Check the run directory before reusing this ID.")
         print("Resuming" if resume else "New run", run.name, flush=True)
         setup_data(ds)
-    flags = training_flags(ds)
+    flags = cpul_flags() if cpul else training_flags(ds)
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "flags": flags}
+    if cpul:
+        config["cpul"] = CPUL_BASE
+        extra = ["--out_dir", str(run)]
+        script = "cpul_train.py"
+        print("CPUL: frozen repro-02 epoch 17, training the utility and interaction heads", flush=True)
+    else:
+        extra = ["--state_dir", str(run), "--out_dir", str(run)]
+        script = "main.py"
     if ds == "flickr30k":
         if not all((DATA / "annotations" / folder / flickr_val.NAME).is_file()
                    for folder in ("retrieved_sentences", "retrieved_entity")):
             raise SystemExit("Run bash tools/molab.sh setup flickr30k first.")
         config.update(selection="max validation CIDEr x100", retrieval=flickr_val.NAME)
     run.mkdir(parents=True, exist_ok=True)
-    extra = ["--state_dir", str(run), "--out_dir", str(run)]
     if resume:
         if "config.json" not in names:
             raise SystemExit("Unknown run. Use run to start a new ID.")
@@ -193,12 +219,13 @@ def train(ds, run, resume):
     print("Training log:", log, flush=True)
     last = f"epoch-{EPOCHS[ds]:03d}"
     if last not in verified_epochs(names):
+        schedule = "CPUL cosine LR" if cpul else f"warmup={WARMUP[ds]} steps"
         print(f"Checking one batch on {DEVICE}: batch={BATCH_SIZE[ds]}, "
-              f"epochs={EPOCHS[ds]}, warmup={WARMUP[ds]} steps", flush=True)
+              f"epochs={EPOCHS[ds]}, {schedule}", flush=True)
         with log.open("a", encoding="utf-8") as output:
-            execute("main.py", [*flags, "--out_dir", str(run), "--smoke"], output)
+            execute(script, [*flags, "--out_dir", str(run), "--smoke"], output)
             print("Smoke batch passed. Starting training.", flush=True)
-            execute("main.py", flags + extra, output)
+            execute(script, flags + extra, output)
     if last not in verified_epochs(listing(run)):
         raise SystemExit("Final checkpoint has not been verified")
     if ds == "flickr30k":
@@ -220,7 +247,7 @@ RELEASE = {
 }
 
 
-def validation_flags(ds, checkpoint, out, *, validation=False):
+def validation_flags(ds, checkpoint, out, *, validation=False, cpul=False, threshold=None):
     split = "nocaps_corpus" if ds == "nocaps" else "test_captions"
     retrieval = {"coco": "coco_image_coco_9", "flickr30k": "flickr30k_image_flickr30k_7",
                  "nocaps": "coco_image_nocaps_7"}[ds]
@@ -238,7 +265,14 @@ def validation_flags(ds, checkpoint, out, *, validation=False):
         "--retrieved_info", retrieval_file, "--k", "5",
         "--prompt_ensemble", "--using_hard_prompt", "--soft_prompt_first",
     ]
-    if ds != "nocaps":
+    if cpul:
+        flags[flags.index("--weight_path") + 1] = str(frozen_base())
+        flags += ["--cpul_head", str(checkpoint)]
+        if not validation:
+            if threshold is None:
+                raise ValueError("Missing validation threshold")
+            flags += ["--cpul_threshold", str(threshold)]
+    elif ds != "nocaps":
         flags += ["--entity_filtering", "--K", "5" if ds == "coco" else "3"]
     if ds == "flickr30k":
         flags.append("--using_greedy_search")
@@ -261,7 +295,7 @@ def validate_flickr(run, checkpoint):
         raise SystemExit("Incomplete validation history. Check the run ID and Drive files.")
     out = run / "validation" / checkpoint.stem
     out.mkdir(parents=True, exist_ok=True)
-    flags = validation_flags("flickr30k", checkpoint, out, validation=True)
+    flags = validation_flags("flickr30k", checkpoint, out, validation=True, cpul=is_cpul(run))
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
     execute("validation.py", flags)
     pred = out / "flickr30k_generated_captions.json"
@@ -271,6 +305,9 @@ def validate_flickr(run, checkpoint):
                    cwd=DATA, check=True)
     scores = json.loads(metrics.read_bytes())["scores_x100"]
     history.append({"epoch": epoch, "val_cider": scores["CIDEr"], "scores_x100": scores})
+    if is_cpul(run):
+        history[-1]["selection"] = json.loads((out / "selection.json").read_bytes())
+        push(out, "selection.json")
     best = select_best(history)
     push(out, "eval-config.json", pred.name, metrics.name)
     if best["epoch"] == epoch:
@@ -297,12 +334,22 @@ def compare_flickr(run):
                                             run_id=None, full=False, debug=False), run)
     report = {"selected_by": "validation CIDEr", "best_epoch": best["epoch"],
               "author_test_x100": reference, "test": {}}
-    for epoch in dict.fromkeys([best["epoch"], 15, EPOCHS["flickr30k"]]):
+    epochs = [best["epoch"]] if is_cpul(run) else [best["epoch"], 15, EPOCHS["flickr30k"]]
+    for epoch in dict.fromkeys(epochs):
         args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
                                   epoch=epoch, full=False, debug=False)
         actual = evaluate(args, run)
         delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
         report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
+        if is_cpul(run):
+            base = RUNS / "flickr30k" / CPUL_BASE["run"]
+            baseline = json.loads(fetch(base, "comparison.json").read_bytes())
+            if baseline["best_epoch"] != CPUL_BASE["epoch"]:
+                raise ValueError("Baseline epoch changed")
+            scores = baseline["test"][str(CPUL_BASE["epoch"])]["scores_x100"]
+            report["repro_02_test_x100"] = scores
+            report["delta_vs_repro_02"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
+            print("CPUL difference vs repro-02:", report["delta_vs_repro_02"])
         print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
     write_json(run / "comparison.json", report)
     push(run, "comparison.json")
@@ -329,7 +376,14 @@ def evaluate(args, run):
         if args.debug:
             out = out / "one-image"
         out.mkdir(parents=True, exist_ok=True)
-        flags = validation_flags(ds, checkpoint, out)
+        if ds == "flickr30k" and args.run_id and not (run / "config.json").exists():
+            fetch(run, "config.json")
+        cpul = bool(args.run_id and is_cpul(run))
+        threshold = None
+        if cpul:
+            row = next(r for r in read_best(run)["history"] if r["epoch"] == epoch)
+            threshold = row["selection"]["threshold"]
+        flags = validation_flags(ds, checkpoint, out, cpul=cpul, threshold=threshold)
         if args.debug:
             flags.append("--debug")
         write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
@@ -342,6 +396,8 @@ def evaluate(args, run):
             flickr_val.check_predictions(pred, "test")
         if args.run_id:
             push(out, "eval-config.json", *[p.name for p in out.glob("*_generated_captions.json")])
+            if cpul:
+                push(out, "selection.json")
     out.mkdir(parents=True, exist_ok=True)
     metrics = out / ("metrics.json" if args.full else "metrics-fast.json")
     subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics),
@@ -362,10 +418,14 @@ def main():
     parser.add_argument("dataset", choices=RELEASE)
     parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
     parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
+    parser.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
     parser.add_argument("--epoch", type=int, help="Select a completed epoch, numbered from 1")
     parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
     args = parser.parse_args()
     cmd, ds = args.command, args.dataset
+    if args.cpul and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
+                      or args.run_id == CPUL_BASE["run"]):
+        parser.error("Use --cpul with a separate Flickr30k training run ID.")
     if args.run_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", args.run_id):
         parser.error("Use letters, digits, underscores and hyphens for the run ID.")
     if cmd in ("setup", "score") and args.run_id:
@@ -379,7 +439,7 @@ def main():
         return
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
     if cmd == "auto":
-        train(ds, run, resume=None)
+        train(ds, run, resume=None, cpul=args.cpul)
     elif cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
@@ -396,7 +456,7 @@ def main():
     elif cmd in ("eval", "score"):
         evaluate(args, run)
     else:
-        train(ds, run, cmd == "resume")
+        train(ds, run, cmd == "resume", cpul=args.cpul)
 
 
 if __name__ == "__main__":

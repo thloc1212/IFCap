@@ -15,9 +15,9 @@ class att_gt_n_rt(nn.Module):
         super(att_gt_n_rt, self).__init__()
         self.transformer = Transformer(d_model, num_layers, num_heads)
 
-    def forward(self, x: torch.Tensor, rtf: torch.Tensor=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rtf: torch.Tensor=None, mask=None) -> torch.Tensor:
         rtf = rtf if rtf is not None else x
-        outputs = self.transformer(x, rtf)
+        outputs = self.transformer(x, rtf, mask)
         return outputs
 
 
@@ -78,11 +78,19 @@ class MultiHeadAttention(nn.Module):
         if mask is not None:
             if mask.dim() == 2:
                 mask = mask.unsqueeze(dim = 1) # expending dimension, shape: (batch_size, 1, m_seq)
-            attention = attention.masked_fill(mask.unsqueeze(dim = 3), float("-inf")) # expending dimension n_seq head and fill -inf according to mask
+            # A counterfactual may remove every retrieved caption. In that case
+            # keep the residual query and suppress even the projection bias.
+            empty = mask.all(dim=2, keepdim=True)
+            attention = attention.masked_fill(mask.unsqueeze(3), float("-inf"))
+            attention = attention.masked_fill(empty.unsqueeze(3), 0)
 
         attention = attention.softmax(dim = 2) # softmax alongside the dimension of key_value pairs
+        if mask is not None:
+            attention = attention.masked_fill(mask.unsqueeze(3), 0)
         outputs = torch.einsum('bnmh,bmhd->bnhd', attention, values).reshape(b, n, d_query) # (batch_size, n_seq, d_query)
         outputs = self.project(outputs)
+        if mask is not None:
+            outputs = outputs.masked_fill(empty, 0)
         return outputs, attention
 
 class TransformerLayer(nn.Module):
@@ -164,7 +172,7 @@ class MappingNetwork(nn.Module):
         self.crossatt = att_gt_n_rt(d_model, 1, num_heads)
         self.device = device
         
-    def forward(self, x: torch.Tensor, rtf: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rtf: torch.Tensor, *, retrieval_mask=None, return_attention=False):
         """
         Args:
             x: clip cls feature with a shape of (batch_size, clip_hidden_size)
@@ -175,11 +183,14 @@ class MappingNetwork(nn.Module):
         prefix = self.prefix_const.unsqueeze(dim=0).expand(x.shape[0], *self.prefix_const.shape)  # (b, prefix_length, d_model)
 
         rtf = self.rt_linear(rtf)
-        att_gt_n_rt = self.crossatt(x, rtf)
+        att_gt_n_rt = self.crossatt(x, rtf, retrieval_mask)
 
         inputs = torch.cat((att_gt_n_rt, prefix), dim = 1) # (b, clip_project_length + prefix_length, d_model)
         outputs = self.transformer(inputs)[:, self.clip_project_length:, :] # (b, prefix_length, d_model)
 
+        if return_attention:
+            # [batch, projected queries, retrieved captions, heads] -> [batch, k]
+            return outputs, self.crossatt.transformer.attentions[-1].mean(dim=(1, 3))
         return outputs
 
 def get_language_mode(lm_type):

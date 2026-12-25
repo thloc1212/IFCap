@@ -1,5 +1,7 @@
 # Chạy IFCap trên Molab
 
+Thí nghiệm [CPUL trên Flickr30k](CPUL.md) dùng checkpoint đã đóng băng của `repro-02` và cờ `--cpul`. Khối lệnh bên dưới dành cho baseline IFCap.
+
 Nhánh `molab` dùng dữ liệu ảnh đã trích xuất từ [IFCap v1.0](https://github.com/boreng0817/IFCap/releases/tag/v1.0), [OpenAI CLIP ViT-B/32](https://github.com/openai/CLIP) và [GPT-2](https://huggingface.co/openai-community/gpt2/tree/607a30d783dfa663caf39e06633721c8d4cfcd7e). Các file có SHA-256 trong [tools/assets.json](tools/assets.json). Các bước dưới đây không cần tải ảnh gốc hay chạy lại retrieval.
 
 ## Dán một lần để chạy Flickr30k

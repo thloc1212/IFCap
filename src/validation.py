@@ -174,6 +174,10 @@ def validation_coco_flickr30k(
         eval_rt = {annotations[0][0]: eval_rt[annotations[0][0]]}
     test_rt_id = [l[0] for l in annotations]
     test_rt_caps = [cap for image_id in test_rt_id for cap in eval_rt[image_id][:args.k]]
+    selector = None
+    if args.cpul_head:
+        from cpul import Selector, calibrate
+        selector = Selector(args.cpul_head, {k: eval_rt[k] for k in test_rt_id}, encoder, device)
 
     ## captions to clip features
     bs = 1000
@@ -190,6 +194,21 @@ def validation_coco_flickr30k(
     for image_id, idx in zip(test_rt_id, range(0, len(rt_feats), args.k)):
         eval_rt_dic[image_id] = rt_feats[idx:idx+args.k]
 
+    if selector:
+        # Compute each mapping and each entity score once. Calibration is restricted
+        # to the complete validation split, never a test batch or reference caption.
+        soft_cache, scores = {}, {}
+        for key, feature, _ in annotations:
+            q = torch.nn.functional.normalize(feature.float()[None].to(device), dim=-1)
+            rt = eval_rt_dic[key].float()[None]
+            soft, attention = model.mapping_network(q, rt, return_attention=True)
+            soft_cache[key] = soft
+            scores[key] = selector.predict(key, q, soft, rt, attention)
+        threshold = args.cpul_threshold
+        if threshold is None:
+            if os.path.basename(args.path_of_val_datasets) != "val_captions.json" or args.debug:
+                raise ValueError("Test requires a threshold frozen on validation")
+            threshold = calibrate(selector.groups, scores)
 
     predicts = []
     for idx, item in tqdm(enumerate(annotations), total=len(annotations)):
@@ -207,11 +226,16 @@ def validation_coco_flickr30k(
 
         rt_feats = eval_rt_dic[image_id]
         rt_feats = rt_feats.to(torch.float32)
-        continuous_embeddings = model.mapping_network(image_features, rt_feats.unsqueeze(0)).view(-1, args.continuous_prompt_length, model.gpt_hidden_size)
+        if selector:
+            continuous_embeddings = soft_cache[image_id]
+        else:
+            continuous_embeddings = model.mapping_network(image_features, rt_feats.unsqueeze(0)).view(-1, args.continuous_prompt_length, model.gpt_hidden_size)
 
         if args.using_hard_prompt:
             key = image_id
-            if not args.entity_filtering:
+            if selector:
+                detected_objects, utilities = selector.decide(key, scores[key], threshold)
+            elif not args.entity_filtering:
                 logits = image_text_simiarlity(texts_embeddings, temperature = args.temperature, images_features = image_features)
                 detected_objects, _ = top_k_categories(entities_text, logits, args.top_k, args.threshold) # List[List[]], [[category1, category2, ...], [], ...]
                 detected_objects = detected_objects[0] # infering single image -> List[category1, category2, ...]
@@ -251,11 +275,21 @@ def validation_coco_flickr30k(
         
         predict = {}
         predict['detected_objects'] = detected_objects
+        if selector:
+            predict['cpul'] = utilities
         predict["split"] = 'val' if 'val_captions' in args.path_of_val_datasets else 'test'
         predict["image_name"] = image_id
         predict["captions"] = captions
         predict["prediction"] = sentence
         predicts.append(predict)
+
+    if selector:
+        counts = [len(row["detected_objects"]) for row in predicts]
+        stats = {"threshold": threshold, "entities_per_image": sum(counts) / len(counts),
+                 "empty_prompts": counts.count(0)}
+        print("CPUL selection:", stats)
+        with open(os.path.join(args.out_path, "selection.json"), "w") as f:
+            json.dump(stats, f, allow_nan=False)
     
     out_json_path = os.path.join(args.out_path, f'{args.name_of_datasets}_generated_captions.json')
     with open(out_json_path, 'w') as outfile:
@@ -269,7 +303,12 @@ def main(args) -> None:
     clip_hidden_size = 640 if 'RN' in args.clip_model else 512
 
     # loading categories vocabulary for objects
-    if args.name_of_entities_text == 'visual_genome_entities':
+    if args.cpul_head:
+        if not (args.name_of_datasets == "flickr30k" and args.k == 5 and args.using_hard_prompt
+                and args.soft_prompt_first and not args.only_hard_prompt and not args.entity_filtering):
+            raise ValueError("CPUL requires Flickr30k soft-first prompts, k=5, no frequency filter")
+        entities_text = texts_embeddings = None
+    elif args.name_of_entities_text == 'visual_genome_entities':
         entities_text = load_entities_text(args.name_of_entities_text, './annotations/vocabulary/all_objects_attributes_relationships.pickle', not args.disable_all_entities)
         if args.prompt_ensemble: # loading ensemble embeddings
             texts_embeddings = clip_texts_embeddings(entities_text, f'./annotations/vocabulary/visual_genome_embedding_{clip_name}_with_ensemble.pickle')
@@ -307,7 +346,7 @@ def main(args) -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.language_model)
     model = ClipCaptionModel(args, args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, gpt_type = args.language_model, k=args.k)
     state = torch.load(args.weight_path, map_location="cpu", weights_only=True)
-    model.load_state_dict(state.get("model", state), strict=False)
+    model.load_state_dict(state.get("model", state), strict=bool(args.cpul_head))
     del state
     model.to(device)
     model.eval()
@@ -330,6 +369,8 @@ def main(args) -> None:
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser()
+    parser.add_argument('--cpul_head', help='CPUL predictor checkpoint for the frozen Flickr30k model')
+    parser.add_argument('--cpul_threshold', type=float, help='Fixed validation threshold for test')
     parser.add_argument('--device', default = 'cuda')
     parser.add_argument('--clip_model', default = 'ViT-B/32')
     parser.add_argument('--language_model', default = 'gpt2')
