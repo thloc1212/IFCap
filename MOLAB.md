@@ -12,7 +12,7 @@ Chạy trong Bash. Lần đầu lấy SHA của nhánh, lưu lại SHA in ra đ�
 (
 set -euo pipefail
 export LC_ALL=C LANG=C
-PROJECT=ifcap REPO=https://github.com/thloc1212/IFCap.git BRANCH=molab DS=coco
+PROJECT=ifcap REPO=https://github.com/thloc1212/IFCap.git BRANCH=molab DS=flickr30k
 SHA=$(git ls-remote --exit-code "$REPO" "refs/heads/$BRANCH" | cut -f1)
 echo "$SHA"
 test -s /marimo/KLTN_DRIVE_PRIVATE.env
@@ -30,7 +30,31 @@ Setup tạo môi trường `.venv-molab`, dùng lại PyTorch và torchvision c�
 
 Dữ liệu dùng chung ở `kltnbackup:KLTNRUNS/ifcap/data/images/v1.0/`. Launcher ưu tiên file local khớp SHA-256, rồi đến Drive. File thiếu trên Drive được bổ sung từ nguồn gốc và kiểm tra bằng `rclone check`. Lỗi kết nối, xác thực hoặc sai checksum sẽ dừng lệnh.
 
-## Chạy trong thư mục src của SHA đã chọn
+## Flickr30k · 30 epoch và chọn best theo CIDEr
+
+Khối setup chỉ cài môi trường và chuẩn bị dữ liệu. Khi muốn huấn luyện, dùng lệnh riêng trong thư mục mã nguồn của SHA đã chọn.
+
+| Mục tiêu | Lệnh Bash |
+| --- | --- |
+| Train mới | `bash tools/molab.sh run flickr30k repro-01` |
+| Tiếp tục cùng thí nghiệm sau setup | `bash tools/molab.sh resume flickr30k repro-01` |
+| Kiểm tra best và các epoch đã xác minh | `bash tools/molab.sh status flickr30k repro-01` |
+| Xem log | `tail -n 50 -F /marimo/ifcap/runs/flickr30k/repro-01/train.log` |
+| Chấm thêm METEOR và SPICE cho best | `bash tools/molab.sh eval flickr30k repro-01 --full` |
+| Chấm một epoch cụ thể | `bash tools/molab.sh eval flickr30k repro-01 --epoch 15` |
+
+Lịch train gốc có 1.812 batch mỗi epoch, tổng cộng 54.360 batch. Sau từng epoch, launcher chấm 1.014 ảnh validation và chọn CIDEr cao nhất. Nếu điểm bằng nhau, giữ epoch sớm hơn. Không dừng sớm. Resume tiếp tục từ checkpoint đầy đủ mới nhất đã xác minh, kể cả khi epoch tốt nhất trước đó có điểm cao hơn.
+
+Tác giả cung cấp retrieval cho test. Riêng validation, launcher dùng ViT-B/32 có sẵn để tìm 7 caption gần nhất trong 145.000 caption train cho từng ảnh, đếm mỗi danh từ tối đa một lần mỗi caption và dùng ngưỡng 3. Đây là cách chọn checkpoint bổ sung của nhánh này. Test vẫn dùng file retrieval và entity gốc, greedy search và 1.000 ảnh test.
+
+Sau khi chốt best, launcher mới chấm test cho best, epoch 15 (mốc tương ứng tên checkpoint gốc `0014`) và epoch 30. Các điểm test không thay đổi lựa chọn best. Tại `kltnbackup:KLTNRUNS/ifcap/runs/flickr30k/repro-01/` có các file sau.
+
+- `best.pt` chứa trọng số mô hình tốt nhất để inference. `best.json` ghi epoch, CIDEr validation, lịch sử điểm và tên checkpoint đầy đủ.
+- `validation/epoch-NNN/` chứa caption và điểm validation. `eval/epoch-NNN/flickr30k/` chứa kết quả test.
+- `comparison.json` so sánh BLEU, ROUGE-L và CIDEr với caption tác giả đã chấm lại trên cùng bộ đo. CIDEr tham chiếu là 64,5238 trên thang ×100.
+- Drive giữ cả 30 checkpoint cho resume và đánh giá từng epoch. Dự trù khoảng 65 GB ngoài bộ dữ liệu chung. Việc chấm validation mỗi epoch sẽ tốn thêm thời gian.
+
+## Các lệnh khác trong thư mục src của SHA đã chọn
 
 Chạy từng lệnh theo nhu cầu. Các lệnh dưới đây giả định terminal đã ở `/marimo/ifcap/src-<SHA>`.
 
@@ -46,7 +70,7 @@ Chạy từng lệnh theo nhu cầu. Các lệnh dưới đây giả định ter
 | Chấm checkpoint sau 5 epoch của mình | `bash tools/molab.sh eval coco baseline-01 --epoch 5 --full` |
 | Chấm model COCO của mình trên NoCaps | `bash tools/molab.sh eval nocaps baseline-01 --full` |
 
-Thay `coco` bằng `flickr30k` cho thí nghiệm Flickr30k. NoCaps chỉ dùng để đánh giá. Bỏ `--epoch` để lấy epoch đã xác minh gần nhất. Các số epoch của launcher bắt đầu từ 1. Checkpoint do tác giả phát hành giữ nguyên tên gốc.
+NoCaps chỉ dùng để đánh giá. Với run ID và không có `--epoch`, lệnh eval chọn best cho Flickr30k và checkpoint mới nhất cho COCO hoặc NoCaps. Các số epoch của launcher bắt đầu từ 1. Checkpoint do tác giả phát hành giữ nguyên tên gốc.
 
 | Dataset | Cấu hình train | Checkpoint gốc để eval | CIDEr × 100 khi chấm lại caption tác giả |
 | --- | --- | --- | ---: |

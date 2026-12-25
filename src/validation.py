@@ -173,7 +173,7 @@ def validation_coco_flickr30k(
         annotations = annotations[:1]
         eval_rt = {annotations[0][0]: eval_rt[annotations[0][0]]}
     test_rt_id = [l[0] for l in annotations]
-    test_rt_caps = [i for _, caps in eval_rt.items() for i in caps[:args.k]]
+    test_rt_caps = [cap for image_id in test_rt_id for cap in eval_rt[image_id][:args.k]]
 
     ## captions to clip features
     bs = 1000
@@ -181,7 +181,7 @@ def validation_coco_flickr30k(
     for idx in range(0, len(test_rt_caps), bs):
         caps = test_rt_caps[idx:idx+bs]
         with torch.no_grad():
-            rt_feat_batch = encoder.encode_text(clip.tokenize(caps).to(device))
+            rt_feat_batch = encoder.encode_text(clip.tokenize(caps, truncate=True).to(device))
             rt_feats.append(rt_feat_batch)
 
     ## connect image id with clip features
@@ -251,7 +251,7 @@ def validation_coco_flickr30k(
         
         predict = {}
         predict['detected_objects'] = detected_objects
-        predict["split"] = 'valid'
+        predict["split"] = 'val' if 'val_captions' in args.path_of_val_datasets else 'test'
         predict["image_name"] = image_id
         predict["captions"] = captions
         predict["prediction"] = sentence

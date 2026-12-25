@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from assets import DATA, HOME, LOCAL, MODELS, REMOTE, ROOT, digest, prepare, publish, rc
+import flickr_val
 
 EPOCHS = {"coco": 5, "flickr30k": 30}
 DEVICE = os.environ.get("IFCAP_DEVICE", "cuda:0")
@@ -41,6 +42,12 @@ def listing(run):
 
 def push(run, *names):
     publish(run, remote_dir(run), names)
+
+
+def read_best(run):
+    # Read-only status queries must never replace a training process's index.
+    data = (run / "best.json").read_bytes() if LOCAL else rc("cat", remote_dir(run) + "/best.json")
+    return json.loads(data)
 
 
 def fetch(run, name, expected=None):
@@ -83,6 +90,8 @@ def sync_epoch(path):
     marker.write_text(checksum + "\n", encoding="ascii")
     push(run, marker.name)
     print("Checkpoint verified:", path.name, flush=True)
+    if run.parent.name == "flickr30k":
+        validate_flickr(run, path)
     # Drive keeps every epoch, the disposable GPU disk only needs the latest.
     if not LOCAL:
         previous = run / f"epoch-{int(path.stem[-3:]) - 1:03d}.pt"
@@ -114,6 +123,11 @@ def train(ds, run, resume):
         return
     flags = training_flags(ds)
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "flags": flags}
+    if ds == "flickr30k":
+        if not all((DATA / "annotations" / folder / flickr_val.NAME).is_file()
+                   for folder in ("retrieved_sentences", "retrieved_entity")):
+            raise SystemExit("Run bash tools/molab.sh setup flickr30k first.")
+        config.update(selection="max validation CIDEr x100", retrieval=flickr_val.NAME)
     run.mkdir(parents=True, exist_ok=True)
     extra = ["--state_dir", str(run), "--out_dir", str(run)]
     if resume:
@@ -125,8 +139,17 @@ def train(ds, run, resume):
         fetch(run, "versions.txt")
         if "train.log" in names:
             fetch(run, "train.log")
+        if ds == "flickr30k":
+            if "best.json" in names:
+                fetch(run, "best.json")
+            else:
+                write_json(run / "best.json", {"history": []})
         if verified_epochs(names):
-            extra += ["--resume_state", str(restore(run, names))]
+            checkpoint = restore(run, names)
+            if ds == "flickr30k":
+                # A session can stop between checkpoint verification and validation.
+                validate_flickr(run, checkpoint)
+            extra += ["--resume_state", str(checkpoint)]
     else:
         if names or any(run.iterdir()):
             raise SystemExit("Run ID in use. Use resume or choose a new ID.")
@@ -136,13 +159,16 @@ def train(ds, run, resume):
         push(run, "config.json", "versions.txt")
     log = run / "train.log"
     print("Training log:", log, flush=True)
-    with log.open("a", encoding="utf-8") as output:
-        execute("main.py", [*flags, "--out_dir", str(run), "--smoke"], output)
-        print("Smoke batch passed. Starting training.", flush=True)
-        execute("main.py", flags + extra, output)
     last = f"epoch-{EPOCHS[ds]:03d}"
+    if last not in verified_epochs(names):
+        with log.open("a", encoding="utf-8") as output:
+            execute("main.py", [*flags, "--out_dir", str(run), "--smoke"], output)
+            print("Smoke batch passed. Starting training.", flush=True)
+            execute("main.py", flags + extra, output)
     if last not in verified_epochs(listing(run)):
         raise SystemExit("Final checkpoint has not been verified")
+    if ds == "flickr30k":
+        compare_flickr(run)
     push(run, "train.log")
     write_json(run / "COMPLETE.json", {"epoch": EPOCHS[ds], "sha": config["sha"]})
     push(run, "COMPLETE.json")
@@ -157,17 +183,22 @@ RELEASE = {
 }
 
 
-def validation_flags(ds, checkpoint, out):
+def validation_flags(ds, checkpoint, out, *, validation=False):
     split = "nocaps_corpus" if ds == "nocaps" else "test_captions"
     retrieval = {"coco": "coco_image_coco_9", "flickr30k": "flickr30k_image_flickr30k_7",
                  "nocaps": "coco_image_nocaps_7"}[ds]
+    retrieval_file = "caption_" + retrieval + ".json"
+    if validation:
+        if ds != "flickr30k":
+            raise ValueError("Only Flickr30k has validation retrieval")
+        split, retrieval_file = "val_captions", flickr_val.NAME
     flags = [
         "--device", DEVICE, "--clip_model", "ViT-B/32", "--language_model", str(MODELS / "gpt2"),
         "--name_of_datasets", ds, "--weight_path", str(checkpoint), "--out_path", str(out),
         "--path_of_val_datasets", f"annotations/{ds}/{split}.json", "--using_image_features",
         "--name_of_entities_text", "coco_entities" if ds == "coco" else "vinvl_vgoi_entities",
         "--threshold", {"coco": "0.4", "flickr30k": "0.3", "nocaps": "0.2"}[ds],
-        "--retrieved_info", "caption_" + retrieval + ".json", "--k", "5",
+        "--retrieved_info", retrieval_file, "--k", "5",
         "--prompt_ensemble", "--using_hard_prompt", "--soft_prompt_first",
     ]
     if ds != "nocaps":
@@ -175,6 +206,70 @@ def validation_flags(ds, checkpoint, out):
     if ds == "flickr30k":
         flags.append("--using_greedy_search")
     return flags
+
+
+def select_best(history):
+    """Keep the earliest epoch on a tie. Only validation enters this decision."""
+    winner = max(history, key=lambda item: item["val_cider"])
+    return {**winner, "checkpoint": f"epoch-{winner['epoch']:03d}.pt", "history": history}
+
+
+def validate_flickr(run, checkpoint):
+    epoch = int(checkpoint.stem.split("-")[1])
+    index = run / "best.json"
+    history = json.loads(index.read_bytes())["history"] if index.exists() else []
+    if len(history) == epoch:
+        return
+    if [row["epoch"] for row in history] != list(range(1, epoch)):
+        raise SystemExit("Incomplete validation history. Check the run ID and Drive files.")
+    out = run / "validation" / checkpoint.stem
+    out.mkdir(parents=True, exist_ok=True)
+    flags = validation_flags("flickr30k", checkpoint, out, validation=True)
+    write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
+    execute("validation.py", flags)
+    pred = out / "flickr30k_generated_captions.json"
+    flickr_val.check_predictions(pred, "val")
+    metrics = out / "metrics-fast.json"
+    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics)],
+                   cwd=DATA, check=True)
+    scores = json.loads(metrics.read_bytes())["scores_x100"]
+    history.append({"epoch": epoch, "val_cider": scores["CIDEr"], "scores_x100": scores})
+    best = select_best(history)
+    push(out, "eval-config.json", pred.name, metrics.name)
+    if best["epoch"] == epoch:
+        # Export model-only weights for inference. The full checkpoint stays available
+        # for exact epoch-boundary resume even when a later epoch performs worse.
+        import torch
+        state = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
+        tmp = run / "best.pt.part"
+        torch.save(state["model"], tmp)
+        os.replace(tmp, run / "best.pt")
+        push(run, "best.pt")
+    write_json(index, best)
+    push(run, index.name)
+    print(f"Epoch {epoch}: validation CIDEr {scores['CIDEr']:.4f} | "
+          f"best epoch {best['epoch']}, CIDEr {best['val_cider']:.4f}", flush=True)
+
+
+def compare_flickr(run):
+    """Freeze the validation choice before scoring any test predictions."""
+    best = json.loads((run / "best.json").read_bytes())
+    if len(best["history"]) != EPOCHS["flickr30k"]:
+        raise SystemExit("Incomplete validation history. Refusing test evaluation.")
+    reference = evaluate(argparse.Namespace(command="score", dataset="flickr30k",
+                                            run_id=None, full=False, debug=False), run)
+    report = {"selected_by": "validation CIDEr", "best_epoch": best["epoch"],
+              "author_test_x100": reference, "test": {}}
+    for epoch in dict.fromkeys([best["epoch"], 15, EPOCHS["flickr30k"]]):
+        args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
+                                  epoch=epoch, full=False, debug=False)
+        actual = evaluate(args, run)
+        delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
+        report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
+        print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
+    write_json(run / "comparison.json", report)
+    push(run, "comparison.json")
+    print("Test comparison:", run / "comparison.json")
 
 
 def evaluate(args, run):
@@ -186,7 +281,11 @@ def evaluate(args, run):
         out = HOME / "scores" / ds
     else:
         if args.run_id:
-            checkpoint = restore(run, listing(run), args.epoch)
+            epoch = args.epoch
+            if ds == "flickr30k" and epoch is None:
+                epoch = read_best(run)["epoch"]
+                print("Best validation checkpoint, epoch", epoch)
+            checkpoint = restore(run, listing(run), epoch)
             out = run / "eval" / checkpoint.stem / ds
         else:
             out = HOME / "baseline" / ds / revision()
@@ -202,6 +301,8 @@ def evaluate(args, run):
         if args.debug:
             print("One-image prediction:", pred)
             return
+        if ds == "flickr30k":
+            flickr_val.check_predictions(pred, "test")
         if args.run_id:
             push(out, "eval-config.json", *[p.name for p in out.glob("*_generated_captions.json")])
     out.mkdir(parents=True, exist_ok=True)
@@ -211,6 +312,7 @@ def evaluate(args, run):
     if args.run_id:
         push(out, metrics.name)
     print("Metrics:", metrics)
+    return json.loads(metrics.read_bytes())["scores_x100"]
 
 
 def main():
@@ -237,11 +339,16 @@ def main():
         parser.error("--epoch requires eval with a run ID and a positive epoch number.")
     if cmd == "setup":
         prepare()
+        if ds == "flickr30k":
+            flickr_val.build()
         return
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
     if cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
+        if "best.json" in names:
+            best = read_best(run)
+            print("Best epoch:", best["epoch"], "Validation CIDEr:", best["val_cider"])
     elif cmd == "logs":
         log = run / "train.log"
         if not log.exists():
