@@ -37,6 +37,9 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" src/validation.py --help >/dev/null
     if [[ " $* " == *" --cpul "* ]]; then
         "$py" src/cpul_train.py --help >/dev/null
+    elif [[ " $* " == *" --srr "* ]]; then
+        "$py" src/reliance_train.py --help >/dev/null
+        "$py" src/reliance_probe.py --help >/dev/null
     elif [[ " $* " == *" --joint "* ]]; then
         "$py" src/joint_train.py --help >/dev/null
     fi

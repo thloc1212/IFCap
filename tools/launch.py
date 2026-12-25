@@ -94,6 +94,7 @@ def main():
     parser.add_argument("dataset", choices=("flickr30k", "coco"))
     parser.add_argument("run_id")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--srr", action="store_true", help="Selective retrieval reliance")
     mode.add_argument("--cpul", action="store_true", help="Train the frozen IFCap utility selector")
     mode.add_argument("--joint", action="store_true", help="Fine-tune IFCap and CPUL jointly")
     parser.add_argument("--tail-only", action="store_true", help="Show logs without starting any job")
@@ -104,6 +105,8 @@ def main():
     command = ["bash", str(Path(__file__).with_name("molab.sh")), "auto", args.dataset, args.run_id]
     if args.cpul:
         command.append("--cpul")
+    if args.srr:
+        command.append("--srr")
     if args.joint:
         if not args.tail_only:
             check_previous(Path(os.environ["IFCAP_HOME"]))

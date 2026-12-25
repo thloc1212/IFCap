@@ -21,6 +21,19 @@ RUNS = HOME / "runs"
 CPUL_BASE = {"run": "repro-02", "epoch": 17,
              "sha256": "c795c5163c393325a3575f3c4e5f9d3530c2525888ec3c7a7bc5fb80d70a7931"}
 JOINT_EPOCHS = 10
+SRR_EPOCHS = 5
+
+
+def reliance_flags():
+    return ["--device", DEVICE, "--base", str(frozen_base()),
+            "--language_model", str(MODELS / "gpt2"), "--bs", str(BATCH_SIZE["flickr30k"]),
+            "--epochs", str(SRR_EPOCHS), "--gpt_lr", "1e-6", "--mapping_lr", "5e-6",
+            "--pairs", "64", "--weight", "0.1"]
+
+
+def is_srr(run):
+    path = run / "config.json"
+    return path.is_file() and "srr" in json.loads(path.read_bytes())
 
 
 def joint_flags():
@@ -170,7 +183,7 @@ def setup_data(ds):
         flickr_val.build()
 
 
-def train(ds, run, resume, cpul=False, joint=False):
+def train(ds, run, resume, cpul=False, joint=False, srr=False):
     automatic = resume is None
     names = listing(run)
     print("Results:", run if LOCAL else remote_dir(run), flush=True)
@@ -188,7 +201,14 @@ def train(ds, run, resume, cpul=False, joint=False):
     epochs = JOINT_EPOCHS if joint else EPOCHS[ds]
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0"}
     extra = ["--out_dir", str(run)]
-    if joint:
+    if srr:
+        epochs = SRR_EPOCHS
+        flags = reliance_flags()
+        schedule = "5% warmup + cosine"
+        config["srr"] = {"base": CPUL_BASE, "epochs": epochs, "seed": 30}
+        script = "reliance_train.py"
+        print("Stage 2: selective retrieval reliance from repro-02 epoch 17.", flush=True)
+    elif joint:
         flags = joint_flags()
         schedule = "5% warmup + cosine"
         config["joint"] = {"base": CPUL_BASE, "utility_init": "random", "teacher": "frozen Stage 1 online", "epochs": epochs}
@@ -358,20 +378,23 @@ def compare_flickr(run):
     best = json.loads((run / "best.json").read_bytes())
     joint = is_joint(run)
     expected = JOINT_EPOCHS if joint else EPOCHS["flickr30k"]
+    if is_srr(run):
+        expected = SRR_EPOCHS
     if len(best["history"]) != expected:
         raise SystemExit("Incomplete validation history. Refusing test evaluation.")
     reference = evaluate(argparse.Namespace(command="score", dataset="flickr30k",
                                             run_id=None, full=False, debug=False), run)
     report = {"selected_by": "validation CIDEr", "best_epoch": best["epoch"],
               "author_test_x100": reference, "test": {}}
-    epochs = [best["epoch"]] if is_cpul(run) or joint else [best["epoch"], 15, expected]
+    adapted = is_cpul(run) or joint or is_srr(run)
+    epochs = [best["epoch"]] if adapted else [best["epoch"], 15, expected]
     for epoch in dict.fromkeys(epochs):
         args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
                                   epoch=epoch, full=False, debug=False)
         actual = evaluate(args, run)
         delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
         report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
-        if is_cpul(run) or joint:
+        if adapted:
             base = RUNS / "flickr30k" / CPUL_BASE["run"]
             baseline = json.loads(fetch(base, "comparison.json").read_bytes())
             if baseline["best_epoch"] != CPUL_BASE["epoch"]:
@@ -379,8 +402,20 @@ def compare_flickr(run):
             scores = baseline["test"][str(CPUL_BASE["epoch"])]["scores_x100"]
             report["repro_02_test_x100"] = scores
             report["delta_vs_repro_02"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
-            print("CPUL difference vs repro-02:", report["delta_vs_repro_02"])
+            print("Difference vs repro-02:", report["delta_vs_repro_02"])
         print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
+    if is_srr(run):
+        selected = restore(run, listing(run), best["epoch"])
+        probe = run / "validation-stress.json"
+        execute("reliance_probe.py", ["--base", str(frozen_base()), "--student", str(selected),
+                "--device", DEVICE, "--language_model", str(MODELS / "gpt2"),
+                "--retrieval", flickr_val.NAME, "--out", str(probe)])
+        raw = json.loads(probe.read_bytes())
+        report["validation_stress"] = {
+            model: {branch: details["metrics"] for branch, details in branches.items()}
+            for model, branches in raw.items()
+        }
+        push(run, probe.name)
     write_json(run / "comparison.json", report)
     push(run, "comparison.json")
     print("Test comparison:", run / "comparison.json")
@@ -452,10 +487,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
     mode.add_argument("--joint", action="store_true", help="Jointly fine-tune IFCap and CPUL")
+    mode.add_argument("--srr", action="store_true", help="Selective retrieval reliance from IFCap")
     parser.add_argument("--epoch", type=int, help="Select a completed epoch, numbered from 1")
     parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
     args = parser.parse_args()
     cmd, ds = args.command, args.dataset
+    if args.srr and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
+                     or args.run_id == CPUL_BASE["run"]):
+        parser.error("Use --srr with a separate Flickr30k training run ID.")
     if args.joint and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                        or args.run_id in (CPUL_BASE["run"], "cpul-01", "cpul-joint-01")):
         parser.error("Use --joint with a new Flickr30k training run ID.")
@@ -475,7 +514,7 @@ def main():
         return
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
     if cmd == "auto":
-        train(ds, run, resume=None, cpul=args.cpul, joint=args.joint)
+        train(ds, run, resume=None, cpul=args.cpul, joint=args.joint, srr=args.srr)
     elif cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
@@ -492,7 +531,7 @@ def main():
     elif cmd in ("eval", "score"):
         evaluate(args, run)
     else:
-        train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint)
+        train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint, srr=args.srr)
 
 
 if __name__ == "__main__":

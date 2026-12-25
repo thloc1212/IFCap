@@ -1,5 +1,7 @@
 # Chạy IFCap trên Molab
 
+[Selective Retrieval Reliance](SRR.md) dùng trực tiếp best của repro-02. Đặt `RUN_ID=srr-01` và dùng `bash tools/molab.sh all flickr30k srr-01 --srr`.
+
 Để fine-tune chung GPT-2, mapping và CPUL, xem [CPUL Joint](JOINT.md) với run `cpul-2stage-01` và cờ `--joint`.
 
 Thí nghiệm [CPUL trên Flickr30k](CPUL.md) dùng checkpoint đã đóng băng của `repro-02` và cờ `--cpul`. Khối lệnh bên dưới dành cho baseline IFCap.
