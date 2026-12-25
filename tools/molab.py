@@ -11,7 +11,11 @@ import sys
 from assets import DATA, HOME, LOCAL, MODELS, REMOTE, ROOT, digest, prepare, publish, rc
 import flickr_val
 
-EPOCHS = {"coco": 5, "flickr30k": 30}
+EPOCHS = {"coco": 5, "flickr30k": 20}
+BATCH_SIZE = {"coco": 80, "flickr30k": 256}
+# Keep the original warmup proportion with the new Flickr30k schedule.
+WARMUP = {"coco": 5000, "flickr30k": round(5000 * (145000 // BATCH_SIZE["flickr30k"])
+                                        * EPOCHS["flickr30k"] / ((145000 // 80) * 30))}
 DEVICE = os.environ.get("IFCAP_DEVICE", "cuda:0")
 RUNS = HOME / "runs"
 
@@ -101,7 +105,8 @@ def sync_epoch(path):
 
 def training_flags(ds):
     return [
-        "--bs", "80", "--epochs", str(EPOCHS[ds]), "--device", DEVICE, "--lr", "0.00002",
+        "--bs", str(BATCH_SIZE[ds]), "--epochs", str(EPOCHS[ds]),
+        "--warmup_steps", str(WARMUP[ds]), "--device", DEVICE, "--lr", "0.00002",
         "--random_mask", "--prob_of_random_mask", "0.4", "--clip_model", "ViT-B/32",
         "--language_model", str(MODELS / "gpt2"), "--using_hard_prompt", "--soft_prompt_first",
         "--prefix", "coco" if ds == "coco" else "flickr", "--use_amp", "--num_workers", "4",
@@ -188,7 +193,8 @@ def train(ds, run, resume):
     print("Training log:", log, flush=True)
     last = f"epoch-{EPOCHS[ds]:03d}"
     if last not in verified_epochs(names):
-        print(f"Checking one batch on {DEVICE} before training ({EPOCHS[ds]} epochs).", flush=True)
+        print(f"Checking one batch on {DEVICE}: batch={BATCH_SIZE[ds]}, "
+              f"epochs={EPOCHS[ds]}, warmup={WARMUP[ds]} steps", flush=True)
         with log.open("a", encoding="utf-8") as output:
             execute("main.py", [*flags, "--out_dir", str(run), "--smoke"], output)
             print("Smoke batch passed. Starting training.", flush=True)

@@ -43,7 +43,7 @@ class AllTests(unittest.TestCase):
             if "--resume_state" not in args:
                 self.checkpoint(1)
                 raise RuntimeError("session interrupted")
-            self.checkpoint(30)
+            self.checkpoint(20)
 
         with patch.object(molab, "setup_data") as setup, \
                 patch.object(molab, "execute", side_effect=simulate), \

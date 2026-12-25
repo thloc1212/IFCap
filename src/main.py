@@ -131,6 +131,7 @@ def main():
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     
     parser = argparse.ArgumentParser()
+    parser.add_argument('--warmup_steps', type=int, default=5000)
     parser.add_argument('--bs', type = int, default = 80, help = 'batch size')
     parser.add_argument('--lr', type = float, default = 2e-5, help = 'learning rate for training')
     parser.add_argument('--device', default = 'cuda:1', help = 'gpu for training')
@@ -196,7 +197,7 @@ def main():
     else:
         model = ClipCaptionModel(args, args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, args.num_layers, gpt_type = args.language_model, soft_prompt_first = args.soft_prompt_first, only_hard_prompt = args.only_hard_prompt, k=args.k)
     
-    train(args, datasets, model, output_dir = args.out_dir, output_prefix = args.prefix)
+    train(args, datasets, model, warmup_steps=args.warmup_steps, output_dir = args.out_dir, output_prefix = args.prefix)
 
 if __name__ == '__main__':
     main()
