@@ -21,13 +21,17 @@ RUNS = HOME / "runs"
 CPUL_BASE = {"run": "repro-02", "epoch": 17,
              "sha256": "c795c5163c393325a3575f3c4e5f9d3530c2525888ec3c7a7bc5fb80d70a7931"}
 JOINT_EPOCHS = 10
-SRR_EPOCHS = 5
+SRR_EPOCHS = EPOCHS["flickr30k"]
+# Fast test scores from repro-02/comparison.json, validation winner epoch 17.
+# Reporting only, so an independent run never needs the previous run directory.
+REPRO_02_TEST = {"BLEU-1": 66.943, "BLEU-2": 48.5025, "BLEU-3": 33.8823,
+                 "BLEU-4": 23.0624, "ROUGE-L": 48.5905, "CIDEr": 63.0}
 
 
 def reliance_flags():
-    return ["--device", DEVICE, "--base", str(frozen_base()),
+    return ["--device", DEVICE,
             "--language_model", str(MODELS / "gpt2"), "--bs", str(BATCH_SIZE["flickr30k"]),
-            "--epochs", str(SRR_EPOCHS), "--gpt_lr", "1e-6", "--mapping_lr", "5e-6",
+            "--epochs", str(SRR_EPOCHS), "--gpt_lr", "2e-5", "--mapping_lr", "1e-4",
             "--pairs", "64", "--weight", "0.1"]
 
 
@@ -205,9 +209,10 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False):
         epochs = SRR_EPOCHS
         flags = reliance_flags()
         schedule = "5% warmup + cosine"
-        config["srr"] = {"base": CPUL_BASE, "epochs": epochs, "seed": 30}
+        config["srr"] = {"stages": 1, "gpt": "pretrained", "mapping": "random",
+                         "epochs": epochs, "seed": 30}
         script = "reliance_train.py"
-        print("Stage 2: selective retrieval reliance from repro-02 epoch 17.", flush=True)
+        print("Single-stage SRR: pretrained GPT-2 + new mapping, CE and SRR from epoch 1.", flush=True)
     elif joint:
         flags = joint_flags()
         schedule = "5% warmup + cosine"
@@ -394,12 +399,15 @@ def compare_flickr(run):
         actual = evaluate(args, run)
         delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
         report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
-        if adapted:
+        if is_srr(run):
+            scores = REPRO_02_TEST
+        elif adapted:
             base = RUNS / "flickr30k" / CPUL_BASE["run"]
             baseline = json.loads(fetch(base, "comparison.json").read_bytes())
             if baseline["best_epoch"] != CPUL_BASE["epoch"]:
                 raise ValueError("Baseline epoch changed")
             scores = baseline["test"][str(CPUL_BASE["epoch"])]["scores_x100"]
+        if adapted:
             report["repro_02_test_x100"] = scores
             report["delta_vs_repro_02"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
             print("Difference vs repro-02:", report["delta_vs_repro_02"])
@@ -407,7 +415,7 @@ def compare_flickr(run):
     if is_srr(run):
         selected = restore(run, listing(run), best["epoch"])
         probe = run / "validation-stress.json"
-        execute("reliance_probe.py", ["--base", str(frozen_base()), "--student", str(selected),
+        execute("reliance_probe.py", ["--student", str(selected),
                 "--device", DEVICE, "--language_model", str(MODELS / "gpt2"),
                 "--retrieval", flickr_val.NAME, "--out", str(probe)])
         raw = json.loads(probe.read_bytes())
@@ -487,7 +495,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
     mode.add_argument("--joint", action="store_true", help="Jointly fine-tune IFCap and CPUL")
-    mode.add_argument("--srr", action="store_true", help="Selective retrieval reliance from IFCap")
+    mode.add_argument("--srr", action="store_true", help="Single-stage SRR with a new mapping network")
     parser.add_argument("--epoch", type=int, help="Select a completed epoch, numbered from 1")
     parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
     args = parser.parse_args()

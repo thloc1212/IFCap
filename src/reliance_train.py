@@ -1,4 +1,4 @@
-"""Stage 2: fine-tune standard Flickr30k IFCap with paired retrieval contexts."""
+"""Single-stage Flickr30k training with paired retrieval contexts."""
 import argparse
 from collections import Counter
 import math
@@ -63,14 +63,12 @@ def train(args):
     norm = F.normalize(text, dim=-1)
     if gpu:
         norm = norm.half()
-    print("Stage 2: train captions", len(ids), "eligible for paired loss", sum(map(bool, choices)),
+    print("Single-stage SRR: train captions", len(ids), "eligible for paired loss", sum(map(bool, choices)),
           "batch", args.bs, "BF16", bf16, flush=True)
     encoder, _ = clip.load("ViT-B/32", device=device, download_root=os.getenv("IFCAP_CLIP_DIR"))
     bank = text_bank(encoder.eval(), device)
     del encoder
     model = ClipCaptionModel(args, gpt_type=args.language_model, soft_prompt_first=True, k=5)
-    if not args.resume_state:
-        model.load_state_dict(torch.load(args.base, map_location="cpu", weights_only=True, mmap=True))
     model.to(device).train()
     batches = math.ceil(len(ids) / args.bs)
     steps = batches * args.epochs
@@ -126,7 +124,7 @@ def train(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    for name in ("device", "base", "language_model", "out_dir"):
+    for name in ("device", "language_model", "out_dir"):
         parser.add_argument("--"+name, required=True)
     for name in ("epochs", "bs", "pairs"):
         parser.add_argument("--"+name, required=True, type=int)

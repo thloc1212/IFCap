@@ -33,6 +33,34 @@ class AllTests(unittest.TestCase):
                 patch.dict(os.environ), patch.object(molab, "revision", return_value="test"):
             molab.main()
 
+    def test_srr_single_stage(self):
+        self.run_dir = self.run_dir.with_name("srr-1stage-01")
+        calls = []
+        def worker(script, flags, log):
+            self.assertEqual(script, "reliance_train.py")
+            self.assertNotIn("--base", flags)
+            self.assertEqual(flags[flags.index("--epochs")+1], "20")
+            self.assertEqual(flags[flags.index("--bs")+1], "256")
+            if "--smoke" in flags:
+                return
+            calls.append(flags)
+            if len(calls) == 1:
+                self.assertNotIn("--resume_state", flags)
+                self.checkpoint(1)
+                raise RuntimeError("interrupted")
+            self.assertEqual(flags[flags.index("--resume_state")+1], str(self.run_dir/"epoch-001.pt"))
+            self.checkpoint(20)
+
+        with patch.object(molab, "setup_data"), patch.object(molab, "revision", return_value="test"), \
+                patch.object(molab, "execute", side_effect=worker), patch.object(molab, "validate_flickr"), \
+                patch.object(molab, "compare_flickr") as compare:
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                molab.train("flickr30k", self.run_dir, None, srr=True)
+            for _ in range(2):
+                molab.train("flickr30k", self.run_dir, None, srr=True)
+            self.assertEqual(len(calls), 2)
+            compare.assert_called_once_with(self.run_dir)
+
     def test_interruption_and_resume(self):
         calls = []
 

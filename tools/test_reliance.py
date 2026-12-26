@@ -88,15 +88,12 @@ class RelianceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(molab, "LOCAL", True), \
                 patch.object(molab, "RUNS", Path(tmp)), patch.object(molab, "push"), \
                 patch.object(molab, "restore", return_value="student") as restore, \
-                patch.object(molab, "frozen_base", return_value="base"):
-            run = Path(tmp)/"flickr30k/srr-01"
+                patch.object(molab, "frozen_base", side_effect=AssertionError("No baseline weights")):
+            run = Path(tmp)/"flickr30k/srr-1stage-01"
             run.mkdir(parents=True)
             molab.write_json(run/"config.json", {"srr": {}})
-            base = run.parent/"repro-02"
-            base.mkdir()
-            molab.write_json(base/"comparison.json",
-                             {"best_epoch":17,"test":{"17":{"scores_x100":{"CIDEr":63}}}})
             def probe(script, flags):
+                self.assertNotIn("--base", flags)
                 self.assertEqual(script, "reliance_probe.py")
                 self.assertEqual(flags[flags.index("--student")+1], "student")
                 molab.write_json(run/"validation-stress.json", {"srr":{"hard":{"metrics":{"images":3}}}})

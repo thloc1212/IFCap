@@ -45,6 +45,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     fi
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     echo "Background run + tail: bash tools/molab.sh all flickr30k repro-03"
+    echo "Single-stage SRR: bash tools/molab.sh all flickr30k srr-1stage-01 --srr"
     echo "CPUL on frozen repro-02: bash tools/molab.sh all flickr30k cpul-01 --cpul"
     echo "Joint fine-tuning: bash tools/molab.sh all flickr30k cpul-2stage-01 --joint"
     echo "View the session log only: bash tools/molab.sh tail flickr30k repro-03"

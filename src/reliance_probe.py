@@ -94,6 +94,8 @@ def run(args):
     model.to(args.device).eval()
     output = {}
     for label, path in (("repro-02", args.base), ("srr", args.student)):
+        if path is None:
+            continue
         state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         model.load_state_dict(state.get("model", state), strict=True)
         del state
@@ -118,7 +120,8 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    for name in ("base", "student", "out", "language_model", "device", "retrieval"):
+    parser.add_argument("--base", help="Optional checkpoint for a separate paired comparison")
+    for name in ("student", "out", "language_model", "device", "retrieval"):
         parser.add_argument("--"+name, required=True)
     parser.add_argument("--limit", type=int, default=128)
     run(parser.parse_args())
