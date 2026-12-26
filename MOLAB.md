@@ -1,5 +1,7 @@
 # Chạy IFCap trên Molab
 
+[Adapter ngữ nghĩa](SEMANTIC.md) cho Flickr30k dùng `bash tools/molab.sh all flickr30k semantic-01 --semantic`. Một giai đoạn, batch 256, 20 epoch. Giữ nguyên Gaussian của IFCap, so sánh biểu diễn ảnh trước và sau adapter trên validation.
+
 [Bộ nhớ cặp từ](BINDING.md) trên Flickr30k dùng `RUN_ID=binding-01` và `bash tools/molab.sh all flickr30k binding-01 --binding`. Một stage, 20 epoch, batch 256, CE. Chỉ dùng feature có sẵn và kho caption train.
 
 [Selective Retrieval Reliance](SRR.md) train một giai đoạn từ GPT-2 pretrained và mapping mới. Đặt `RUN_ID=srr-1stage-02` và dùng `bash tools/molab.sh all flickr30k srr-1stage-02 --srr`.

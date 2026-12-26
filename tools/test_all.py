@@ -265,6 +265,7 @@ class AllTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses Linux file locks")
     def test_viewer_can_reattach(self):
+        self.check_reattach("semantic-01", "--semantic")
         self.check_reattach("binding-01", "--binding")
         self.check_reattach("srr-01", "--srr")
         self.check_reattach("cpul-01", "--cpul")

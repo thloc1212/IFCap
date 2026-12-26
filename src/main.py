@@ -131,6 +131,10 @@ def main():
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     
     parser = argparse.ArgumentParser()
+    parser.add_argument('--semantic', action='store_true', help='Train a shared semantic adapter')
+    parser.add_argument('--adapter_lr', type=float, default=1e-4)
+    parser.add_argument('--semantic_weight', type=float, default=0.1)
+    parser.add_argument('--semantic_margin', type=float, default=0.04)
     parser.add_argument('--warmup_steps', type=int, default=5000)
     parser.add_argument('--bs', type = int, default = 80, help = 'batch size')
     parser.add_argument('--lr', type = float, default = 2e-5, help = 'learning rate for training')
@@ -197,6 +201,9 @@ def main():
     else:
         model = ClipCaptionModel(args, args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, args.num_layers, gpt_type = args.language_model, soft_prompt_first = args.soft_prompt_first, only_hard_prompt = args.only_hard_prompt, k=args.k)
     
+    if args.semantic:
+        from semantic_run import train as train_semantic
+        return train_semantic(args, datasets, model)
     train(args, datasets, model, warmup_steps=args.warmup_steps, output_dir = args.out_dir, output_prefix = args.prefix)
 
 if __name__ == '__main__':

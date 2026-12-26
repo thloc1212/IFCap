@@ -310,6 +310,9 @@ def validation_coco_flickr30k(
 
 @torch.no_grad()
 def main(args) -> None:
+    if args.semantic:
+        from semantic_run import evaluate
+        return evaluate(args)
     # initializing
     device = args.device
     clip_name = args.clip_model.replace('/', '') 
@@ -392,6 +395,7 @@ def main(args) -> None:
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser()
+    parser.add_argument('--semantic', action='store_true', help='Evaluate the shared semantic adapter')
     parser.add_argument('--joint', action='store_true', help='Load the complete jointly trained student')
     parser.add_argument('--cpul_head', help='CPUL predictor checkpoint for the frozen Flickr30k model')
     parser.add_argument('--cpul_threshold', type=float, help='Fixed validation threshold for test')

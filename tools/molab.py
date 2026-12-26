@@ -30,6 +30,11 @@ REPRO_02_TEST = {"BLEU-1": 66.943, "BLEU-2": 48.5025, "BLEU-3": 33.8823,
                  "BLEU-4": 23.0624, "ROUGE-L": 48.5905, "CIDEr": 63.0}
 
 
+def is_semantic(run):
+    path = run / "config.json"
+    return path.is_file() and "semantic" in json.loads(path.read_bytes())
+
+
 def is_binding(run):
     path = run / "config.json"
     return path.is_file() and "binding" in json.loads(path.read_bytes())
@@ -252,7 +257,7 @@ def setup_data(ds):
         flickr_val.build()
 
 
-def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False):
+def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, semantic=False):
     automatic = resume is None
     names = listing(run)
     print("Results:", run if LOCAL else remote_dir(run), flush=True)
@@ -306,6 +311,17 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False):
         schedule = f"warmup={WARMUP[ds]} steps"
         extra = ["--state_dir", str(run), "--out_dir", str(run)]
         script = "main.py"
+        if semantic:
+            os.environ["PYTHONHASHSEED"] = "30"  # stable hard-prompt set order on resume
+            flags[flags.index("--num_workers")+1] = "0"
+            flags += ["--semantic", "--noise_variance", "0.016", "--semantic_weight", "0.1",
+                      "--semantic_margin", "0.04", "--adapter_lr", "0.0001"]
+            config["semantic"] = {"stages": 1, "gpt": "pretrained", "mapping": "random",
+                                  "noise": "isotropic Gaussian", "variance": .016,
+                                  "views": 2, "adapter": [512, 1024, 512],
+                                  "objective": "CE + worst-view signed margin",
+                                  "optimizer": "AdamW", "scheduler": "linear", "seed": 30}
+            print("Single-stage semantic adapter. IFCap retrieval, unchanged Gaussian noise.", flush=True)
     config["flags"] = flags
     if binding:
         config.update(selection="max validation CIDEr x100", retrieval="online train-only")
@@ -440,6 +456,9 @@ def validate_flickr(run, checkpoint):
     binding = is_binding(run)
     flags = binding_flags("val", checkpoint, out) if binding else validation_flags(
         "flickr30k", checkpoint, out, validation=True, cpul=is_cpul(run), joint=is_joint(run))
+    semantic = is_semantic(run)
+    if semantic:
+        flags.append("--semantic")
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
     execute("binding_run.py" if binding else "validation.py", flags)
     pred = out / "flickr30k_generated_captions.json"
@@ -449,7 +468,10 @@ def validate_flickr(run, checkpoint):
                    cwd=DATA, check=True)
     scores = json.loads(metrics.read_bytes())["scores_x100"]
     history.append({"epoch": epoch, "val_cider": scores["CIDEr"], "scores_x100": scores})
-    if binding or is_srr(run):
+    if semantic:
+        history[-1]["representation"] = json.loads((out / "representation.json").read_bytes())
+        push(out, "representation.json")
+    if semantic or binding or is_srr(run):
         stats = repetition_stats(json.loads(pred.read_bytes()))
         history[-1]["repetition"] = stats
         print(f"Validation repetition: repeat5={stats['repeat5']}/{stats['images']} "
@@ -516,7 +538,8 @@ def compare_flickr(run):
     report = {"selected_by": "validation CIDEr", "best_epoch": best["epoch"],
               "author_test_x100": reference, "test": {}}
     binding = is_binding(run)
-    adapted = is_cpul(run) or joint or is_srr(run) or binding
+    semantic = is_semantic(run)
+    adapted = is_cpul(run) or joint or is_srr(run) or binding or semantic
     epochs = [best["epoch"]] if adapted else [best["epoch"], expected]
     for epoch in dict.fromkeys(epochs):
         args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
@@ -524,7 +547,7 @@ def compare_flickr(run):
         actual = evaluate(args, run)
         delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
         report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
-        if binding or is_srr(run):
+        if binding or is_srr(run) or semantic:
             scores = REPRO_02_TEST
         elif adapted:
             base = RUNS / "flickr30k" / CPUL_BASE["run"]
@@ -537,6 +560,8 @@ def compare_flickr(run):
             report["delta_vs_repro_02"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
             print("Difference vs repro-02:", report["delta_vs_repro_02"])
         print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
+    if semantic:
+        report["best_validation_representation"] = best["representation"]
     if binding:
         report["binding_swap_validation"] = binding_swap(run, best)
     if is_srr(run):
@@ -593,6 +618,8 @@ def evaluate(args, run):
         binding = bool(args.run_id and is_binding(run))
         flags = binding_flags("test", checkpoint, out) if binding else validation_flags(
             ds, checkpoint, out, cpul=cpul, threshold=threshold, joint=bool(args.run_id and is_joint(run)))
+        if args.run_id and is_semantic(run):
+            flags.append("--semantic")
         if args.debug:
             flags.append("--debug")
         write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
@@ -628,6 +655,7 @@ def main():
     parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
     parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--semantic", action="store_true", help="One-stage shared representation adapter")
     mode.add_argument("--binding", action="store_true", help="Single-stage semantic binding memory")
     mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
     mode.add_argument("--joint", action="store_true", help="Jointly fine-tune IFCap and CPUL")
@@ -636,6 +664,11 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
     args = parser.parse_args()
     cmd, ds = args.command, args.dataset
+    if args.semantic and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
+                          or not (args.run_id or "").startswith("semantic-")):
+        parser.error("Use --semantic with a dedicated Flickr30k semantic-* run ID")
+    if cmd in ("auto", "run", "resume") and (args.run_id or "").startswith("semantic-") and not args.semantic:
+        parser.error("A semantic-* run requires --semantic")
     if args.binding and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                          or not (args.run_id or "").startswith("binding-")):
         parser.error("Use --binding with a dedicated Flickr30k binding-* run ID")
@@ -661,7 +694,8 @@ def main():
         return
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
     if cmd == "auto":
-        train(ds, run, resume=None, cpul=args.cpul, joint=args.joint, srr=args.srr, binding=args.binding)
+        train(ds, run, resume=None, cpul=args.cpul, joint=args.joint, srr=args.srr,
+              binding=args.binding, semantic=args.semantic)
     elif cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
@@ -678,7 +712,8 @@ def main():
     elif cmd in ("eval", "score"):
         evaluate(args, run)
     else:
-        train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint, srr=args.srr, binding=args.binding)
+        train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint, srr=args.srr,
+              binding=args.binding, semantic=args.semantic)
 
 
 if __name__ == "__main__":

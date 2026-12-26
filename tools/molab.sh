@@ -35,7 +35,10 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" -c 'import torch, torchvision, clip, pandas, transformers; from transformers import AdamW; assert torch.cuda.is_available(); print(torch.__version__,transformers.__version__)'
     "$py" src/main.py --help >/dev/null
     "$py" src/validation.py --help >/dev/null
-    if [[ " $* " == *" --binding "* ]]; then
+    if [[ " $* " == *" --semantic "* ]]; then
+        export PYTHONHASHSEED=30
+        "$py" -c 'import semantic_run'
+    elif [[ " $* " == *" --binding "* ]]; then
         "$py" src/binding_run.py --help >/dev/null
     elif [[ " $* " == *" --cpul "* ]]; then
         "$py" src/cpul_train.py --help >/dev/null
@@ -47,6 +50,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     fi
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     echo "Background run + tail: bash tools/molab.sh all flickr30k repro-03"
+    echo "Shared semantic adapter: bash tools/molab.sh all flickr30k semantic-01 --semantic"
     echo "Semantic binding: bash tools/molab.sh all flickr30k binding-01 --binding"
     echo "Single-stage SRR: bash tools/molab.sh all flickr30k srr-1stage-02 --srr"
     echo "CPUL on frozen repro-02: bash tools/molab.sh all flickr30k cpul-01 --cpul"
