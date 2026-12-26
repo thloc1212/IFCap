@@ -37,7 +37,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" src/validation.py --help >/dev/null
     if [[ " $* " == *" --semantic "* ]]; then
         export PYTHONHASHSEED=30
-        "$py" -c 'import semantic_run'
+        "$py" -c 'import fidf, semantic_run'
     elif [[ " $* " == *" --binding "* ]]; then
         "$py" src/binding_run.py --help >/dev/null
     elif [[ " $* " == *" --cpul "* ]]; then
@@ -50,7 +50,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     fi
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     echo "Background run + tail: bash tools/molab.sh all flickr30k repro-03"
-    echo "Shared semantic adapter: bash tools/molab.sh all flickr30k semantic-01 --semantic"
+    echo "F_IDF semantic adapter: bash tools/molab.sh all flickr30k semantic-02 --semantic"
     echo "Semantic binding: bash tools/molab.sh all flickr30k binding-01 --binding"
     echo "Single-stage SRR: bash tools/molab.sh all flickr30k srr-1stage-02 --srr"
     echo "CPUL on frozen repro-02: bash tools/molab.sh all flickr30k cpul-01 --cpul"

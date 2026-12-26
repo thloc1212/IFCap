@@ -7,33 +7,73 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import assets
 import molab
-from semantic import (PAIRS, SemanticAdapter, labels, retrieval_recall,
+import fidf
+from semantic import (SemanticAdapter, load_bank, retrieval_recall,
                       semantic_loss, train_views)
 from utils import noise_injection
 
 
 class SemanticTests(unittest.TestCase):
-    def test_labels_are_directional_and_skip_conflicts(self):
-        y = labels(["A red shirt and a dog", "A blue shirt with a cat",
-                    "red shirt and blue shirt", "dog chasing a man",
-                    "man chasing a dog", "two dogs walking", "hotdog"])
-        for kind, a, b, i, j in [("color", "red shirt", "blue shirt", 0, 1),
-                                  ("object", "dog", "cat", 0, 1),
-                                  ("relation", "dog chasing a man", "man chasing a dog", 3, 4)]:
-            k = PAIRS.index((kind, a, b))
-            self.assertEqual((y[i, k].item(), y[j, k].item()), (1, -1))
-        # Both colors occur, but "shirt" still contrasts with "jacket".
-        self.assertEqual(y[2, PAIRS.index(("color", "red shirt", "blue shirt"))], 0)
-        self.assertEqual(y[2, PAIRS.index(("object", "shirt", "jacket"))], 1)
-        self.assertFalse(y[6].any())
-        self.assertTrue(y[5, PAIRS.index(("count", "two dogs", "three dogs"))])
-        self.assertTrue(y[5, PAIRS.index(("action", "walking", "running"))])
+    def test_idf_scores_and_alignment(self):
+        a, b, c = map(fidf.tokenize, ["Bright kite above trees!", "Dark kite above trees.",
+                                     "a kite for sale"])
+        w = fidf.idf([a, b, c])
+        self.assertGreater(w["bright"], w["kite"])
+        self.assertEqual(fidf.fidf([], [], w), 0.)
+        self.assertEqual(fidf.fidf(a, a + a, w), 1.)
+        left, right, score, _ = fidf.align(a, b, w, .65)
+        self.assertEqual((left, right, score), (("bright",), ("dark",), 1.))
+        self.assertLess(fidf.fidf(a, b, w), score)
+        self.assertIsNone(fidf.align(a, a[::-1], w, .65))
+        self.assertIsNone(fidf.align(a, c, w, .65))
+
+    def test_weighted_differences_and_context_deduplication(self):
+        rows = [(.8, .7, 0, 1, ("x",)), (.9, .8, 0, 2, ("y",)),
+                (.7, .6, 3, 4, ("y",)), (.7, .6, 5, 6, ("z",))]
+        self.assertEqual(fidf.independent(rows), [(0, 2, .9), (5, 6, .7)])
+        axis, agreement = fidf.aggregate(np.eye(2), [.75, .25])
+        np.testing.assert_allclose(axis, fidf.unit(np.array([3., 1.])))
+        self.assertAlmostEqual(agreement, 0.)
+        samples = [(1., .8, 2*i, 2*i+1, (i,)) for i in range(6)]
+        f = np.tile(np.eye(2), (6, 1))
+        for x, y, vectors in [("skate", "skating", f), ("east", "west", f.copy())]:
+            if x == "east":
+                vectors[:6] *= -1
+            self.assertFalse(list(fidf.estimate({((x,), (y,)): samples}, vectors, fidf.SETTINGS)))
+
+    def test_mine_real_vectors_by_row_and_verify_cache(self):
+        records = [([], f"flying {color} kite near tower{i} today", torch.eye(2, 512)[j])
+                   for i in range(6) for j, color in enumerate(("amber", "silver"))]
+        records.append(records[0])
+        report, arrays = fidf.build(records)
+        k = next(i for i, p in enumerate(report["pairs"])
+                 if p["left"] == "amber" and p["right"] == "silver")
+        self.assertEqual(report["pairs"][k]["contexts"], 6)
+        self.assertEqual(report["unique"], 12)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "fidf.npz"
+            np.savez_compressed(path, **arrays)
+            report["sha256"] = molab.digest(path)
+            molab.write_json(folder / "fidf.json", report)
+            digest = fidf.text_digest(r[1] for r in records)
+            targets, axes = load_bank(folder, digest, len(records))
+            self.assertEqual(targets[:, k].tolist(), [1, -1]*6 + [1])
+            torch.testing.assert_close(axes[k], F.normalize(torch.tensor([[1., -1.]+[0.]*510]))[0])
+            first, _ = load_bank(folder, digest, 2, smoke=True)
+            torch.testing.assert_close(first, targets[:2])
+            with self.assertRaisesRegex(ValueError, "order"):
+                load_bank(folder, "bad", len(records))
+            path.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                load_bank(folder, digest, len(records))
 
     def test_noise_unchanged_and_auxiliary_gradient(self):
         adapter = SemanticAdapter(12)
@@ -95,20 +135,21 @@ class SemanticTests(unittest.TestCase):
         from semantic_run import diagnostic
         rows = [("a", None, ["a dog", "a dog on grass"]), ("b", None, ["a cat", "a cat"])]
         text = torch.eye(2).repeat_interleave(2, dim=0)
-        axes = torch.zeros(len(PAIRS), 2)
-        axes[PAIRS.index(("object", "dog", "cat"))] = torch.tensor([1., -1.])
-        with patch("semantic_run.clip_text", return_value=text), patch("semantic_run.directions", return_value=axes):
+        with patch("semantic_run.clip_text", return_value=text):
             result = diagnostic(rows, torch.eye(2), torch.eye(2).flip(0), None)
-        self.assertEqual(result["phrases_with_consensus"], 2)
-        self.assertEqual(result["raw"]["contrast_accuracy"], 100.)
-        self.assertEqual(result["adapted"]["contrast_accuracy"], 0.)
-        self.assertEqual(result["by_type"]["object"], {"pairs": 2, "raw": 100., "adapted": 0.})
-        self.assertIsNone(result["by_type"]["relation"]["raw"])
+        self.assertEqual(result["images"], 2)
+        self.assertEqual(result["raw"]["R@1"], 100.)
+        self.assertEqual(result["adapted"]["R@1"], 0.)
+
+    def test_missing_bank_aborts_resume(self):
+        names = {"epoch-001.ok", "epoch-001.pt", "epoch-001.json", "fidf.json"}
+        with self.assertRaisesRegex(SystemExit, "Missing F_IDF"):
+            molab.ensure_fidf(None, names, None)
 
     def test_resume_selection_and_test_only_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            run = root / "flickr30k/semantic-01"
+            run = root / "flickr30k/semantic-02"
             for folder in ("retrieved_sentences", "retrieved_entity"):
                 p = root / "annotations" / folder / molab.flickr_val.NAME
                 p.parent.mkdir(parents=True)
@@ -126,6 +167,13 @@ class SemanticTests(unittest.TestCase):
             calls = []
 
             def execute(script, flags, output=None):
+                if script == "fidf.py":
+                    self.assertEqual(flags, ["--out_dir", str(run)])
+                    calls.append("mine")
+                    path = run / "fidf.npz"
+                    path.write_bytes(b"mine")
+                    molab.write_json(run / "fidf.json", {"sha256": molab.digest(path), "directions": 2})
+                    return
                 self.assertIn("--semantic", flags)
                 self.assertNotIn("--binding", flags)
                 if script == "main.py":
@@ -167,7 +215,7 @@ class SemanticTests(unittest.TestCase):
                 molab.main()
             molab.main()
             molab.main()
-            self.assertEqual(calls, ["train1", "val", "train2", "val", "test"])
+            self.assertEqual(calls, ["mine", "train1", "val", "train2", "val", "test"])
             result = json.loads((run/"comparison.json").read_bytes())
             self.assertEqual(result["best_validation_representation"]["epoch"], "epoch-001")
             self.assertEqual(result["best_epoch"], 1)

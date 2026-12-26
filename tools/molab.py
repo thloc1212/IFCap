@@ -257,6 +257,21 @@ def setup_data(ds):
         flickr_val.build()
 
 
+def ensure_fidf(run, names, output):
+    """Publish the index last so a pre-training interruption can be retried."""
+    if {"fidf.json", "fidf.npz"} <= names:
+        report = json.loads(fetch(run, "fidf.json").read_bytes())
+        fetch(run, "fidf.npz", report["sha256"])
+        print("Reusing verified F_IDF bank:", report["directions"], "directions", flush=True)
+        return
+    if verified_epochs(names):
+        raise SystemExit("Missing F_IDF bank for a trained checkpoint. Restore the original files.")
+    print("Mining F_IDF contrasts from the Flickr30k train captions.", flush=True)
+    execute("fidf.py", ["--out_dir", str(run)], output)
+    push(run, "fidf.npz")
+    push(run, "fidf.json")
+
+
 def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, semantic=False):
     automatic = resume is None
     names = listing(run)
@@ -317,6 +332,7 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
             flags += ["--semantic", "--noise_variance", "0.016", "--semantic_weight", "0.1",
                       "--semantic_margin", "0.04", "--adapter_lr", "0.0001"]
             config["semantic"] = {"stages": 1, "gpt": "pretrained", "mapping": "random",
+                                  "directions": "train-only F_IDF contextual differences",
                                   "noise": "isotropic Gaussian", "variance": .016,
                                   "views": 2, "adapter": [512, 1024, 512],
                                   "objective": "CE + worst-view signed margin",
@@ -366,6 +382,8 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
         print(f"Checking one batch on {DEVICE}: batch={BATCH_SIZE[ds]}, "
               f"epochs={epochs}, {schedule}", flush=True)
         with log.open("a", encoding="utf-8") as output:
+            if semantic:
+                ensure_fidf(run, names, output)
             execute(script, [*flags, "--out_dir", str(run), "--smoke"], output)
             print("Smoke batch passed. Starting training.", flush=True)
             execute(script, flags + extra, output)

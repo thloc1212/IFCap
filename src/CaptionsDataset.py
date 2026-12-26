@@ -51,6 +51,10 @@ class CaptionsDataset(Dataset):
             N = len(captions_with_entities) * args.few_shot_ratio
             captions_with_entities = captions_with_entities[: int(N)]
             
+        if getattr(args, "semantic", False):
+            from fidf import text_digest
+            self.semantic_digest = text_digest(row[1] for row in captions_with_entities)
+
         if debug: # debug
             captions_with_entities = captions_with_entities[:args.bs]
 

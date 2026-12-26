@@ -1,6 +1,9 @@
 """Shared CLIP-space adapter. All labels are derived from training text only."""
-from collections import defaultdict
-import re
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
 
 import torch
 from torch import nn
@@ -26,59 +29,29 @@ class SemanticAdapter(nn.Module):
         return F.normalize(x + self.gain() * update, dim=-1)
 
 
-def contrasts():
-    """Conservative phrase-level alternatives, not labels for image absence."""
-    for a, b in (("dog", "cat"), ("horse", "cow"), ("guitar", "violin"),
-                 ("bike", "motorcycle"), ("skateboard", "snowboard"),
-                 ("car", "bus"), ("beach", "street"), ("grass", "snow"),
-                 ("football", "basketball"), ("tennis", "baseball"),
-                 ("helmet", "hat"), ("shirt", "jacket"), ("boat", "train"),
-                 ("chair", "bench"), ("ball", "frisbee")):
-        yield "object", a, b
-    for noun in "shirt jacket coat dress hat helmet pants shorts ball car bike dog".split():
-        for a, b in (("red", "blue"), ("black", "white"), ("green", "yellow"),
-                     ("pink", "orange"), ("brown", "gray")):
-            yield "color", a + " " + noun, b + " " + noun
-    for noun in "people men women girls boys children dogs horses players".split():
-        yield "count", "two " + noun, "three " + noun
-    for a, b in (("walking", "running"), ("sitting", "standing"),
-                 ("throwing", "catching"), ("jumping", "climbing"),
-                 ("eating", "drinking"), ("pushing", "pulling"),
-                 ("kicking a ball", "holding a ball"),
-                 ("playing guitar", "playing drums")):
-        yield "action", a, b
-    for actor, target in (("dog", "man"), ("boy", "dog"), ("girl", "dog"),
-                          ("man", "woman"), ("girl", "boy")):
-        yield "relation", f"{actor} chasing a {target}", f"{target} chasing a {actor}"
-    for noun in "car building fence tree wall house table".split():
-        yield "relation", "in front of a " + noun, "behind a " + noun
-    yield "relation", "on the left", "on the right"
-
-
-PAIRS = tuple(contrasts())
-PHRASES = defaultdict(list)
-for index, (_, left, right) in enumerate(PAIRS):
-    PHRASES[left].append((index, 1))
-    PHRASES[right].append((index, -1))
-LENGTHS = sorted({len(p.split()) for p in PHRASES})
-
-
-def labels(texts):
-    """+1/-1 are opposite phrases. Ignore absent or conflicting evidence."""
-    values = torch.zeros(len(texts), len(PAIRS), dtype=torch.int8)
-    array = values.numpy()
-    for i, text in enumerate(texts):
-        words = re.findall(r"[a-z]+", text.lower())
-        found = set()
-        for length in LENGTHS:
-            for j in range(len(words) - length + 1):
-                phrase = " ".join(words[j:j + length])
-                if phrase in PHRASES:
-                    found.update(PHRASES[phrase])
-        for k, sign in found:
-            if (k, -sign) not in found:
-                array[i, k] = sign
-    return values
+def load_bank(directory, digest, size, smoke=False):
+    """Build signed targets by training row ID. The smoke batch uses the prefix."""
+    directory = Path(directory)
+    report = json.loads((directory / "fidf.json").read_bytes())
+    n, k = report["captions"], report["directions"]
+    if report["text_sha256"] != digest or size > n or (size != n and not smoke):
+        raise ValueError("F_IDF caption order or train split mismatch")
+    path = directory / "fidf.npz"
+    if hashlib.sha256(path.read_bytes()).hexdigest() != report["sha256"]:
+        raise ValueError("F_IDF checksum mismatch")
+    with np.load(path, allow_pickle=False) as data:
+        axes = torch.from_numpy(data["axes"])
+        rows, cols, signs = data["rows"], data["columns"], data["signs"]
+    if (axes.shape != (k, 512) or not k or not torch.isfinite(axes).all()
+            or not torch.allclose(axes.norm(dim=1), torch.ones(k), atol=1e-5)
+            or not (rows.shape == cols.shape == signs.shape) or not len(rows)
+            or rows.min() < 0 or rows.max() >= n or cols.min() < 0 or cols.max() >= k
+            or not (np.abs(signs) == 1).all()):
+        raise ValueError("Invalid F_IDF directions or labels")
+    values = np.zeros((size, k), dtype=np.int8)
+    take = rows < size
+    values[rows[take], cols[take]] = signs[take]
+    return torch.from_numpy(values), axes
 
 
 @torch.no_grad()
@@ -90,15 +63,6 @@ def clip_text(encoder, texts, device):
         tokens = clip.tokenize(texts[start:start+size], truncate=True).to(device)
         chunks.append(encoder.encode_text(tokens).float())
     return F.normalize(torch.cat(chunks), dim=-1)
-
-
-def directions(encoder, device):
-    phrases = ["a photo of " + p for _, a, b in PAIRS for p in (a, b)]
-    v = clip_text(encoder, phrases, device)
-    diff = v[::2] - v[1::2]
-    if not torch.isfinite(diff).all() or (diff.norm(dim=-1) < 1e-6).any():
-        raise ValueError("Invalid CLIP contrast directions")
-    return F.normalize(diff, dim=-1)
 
 
 def semantic_loss(a, b, targets, axes, margin):

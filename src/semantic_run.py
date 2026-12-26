@@ -13,7 +13,7 @@ from CaptionsDataset import collate
 from ClipCap import ClipCaptionModel
 from reliance import encode
 from reliance_probe import greedy
-from semantic import (PAIRS, SemanticAdapter, clip_text, directions, labels,
+from semantic import (SemanticAdapter, clip_text, load_bank,
                       retrieval_recall, train_views)
 from training_state import restore_epoch, save_epoch
 
@@ -36,7 +36,7 @@ def train(args, dataset, model):
     if not (args.using_clip_features and args.soft_prompt_first and args.using_hard_prompt
             and not args.only_hard_prompt and not args.frozen_gpt and args.k == 5
             and args.clip_model == "ViT-B/32" and args.noise_variance == .016):
-        raise ValueError("Semantic v1 requires the original Flickr30k settings and Gaussian variance 0.016")
+        raise ValueError("Semantic F_IDF requires the original Flickr30k settings and Gaussian variance 0.016")
     device = torch.device(args.device)
     gpu = device.type == "cuda"
     bf16 = gpu and torch.cuda.is_bf16_supported()
@@ -44,16 +44,16 @@ def train(args, dataset, model):
     batches = size // args.bs
     if not batches or (not args.smoke and size != 145000):
         raise ValueError("Expected the full 145,000-caption train split")
-    targets = labels(dataset.captions).to(device)
+    targets, axes = load_bank(args.out_dir, dataset.semantic_digest, size, args.smoke)
+    targets, axes = targets.to(device), axes.to(device)
     covered = targets.ne(0).any(dim=1).sum().item()
     if not covered:
         raise ValueError("No usable semantic contrasts")
     # Same membership checks as IFCap without repeatedly scanning the vocabulary.
     dataset.objects_vocabs = set(dataset.objects_vocabs)
     dataset.stopwords = set(dataset.stopwords)
-    print(f"Semantic v1: {covered}/{size} train captions with contrasts, "
+    print(f"Semantic F_IDF: {covered}/{size} train captions with contrasts, "
           f"{targets.size(1)} axes, Gaussian variance {args.noise_variance}, BF16={bf16}", flush=True)
-    axes = directions(frozen_clip(device), device)
     model.adapter = SemanticAdapter()
     model.to(device).train()
     opt = torch.optim.AdamW([{"params": model.mapping_network.parameters()},
@@ -113,29 +113,9 @@ def diagnostic(rows, raw, adapted, encoder):
     texts = [s for _, _, refs in rows for s in refs]
     owner = torch.tensor([i for i, row in enumerate(rows) for _ in row[2]], device=raw.device)
     vectors = clip_text(encoder, texts, raw.device)
-    axes = directions(encoder, raw.device)
-    evidence = labels(texts).to(raw.device)
-    votes = torch.zeros(len(raw), len(axes), device=raw.device)
-    votes.index_add_(0, owner, evidence.float())
-    # Require at least two agreeing references and no opposing reference.
-    support = torch.zeros_like(votes).index_add_(0, owner, evidence.abs().float())
-    valid = (votes.abs() >= 2) & (votes.abs() == support)
-    n = int(valid.sum())
-    groups = {kind: [j for j, pair in enumerate(PAIRS) if pair[0] == kind]
-              for kind in sorted({pair[0] for pair in PAIRS})}
-    result = {"images": len(rows), "phrases_with_consensus": n,
-              "by_type": {kind: {"pairs": int(valid[:, idx].sum())}
-                          for kind, idx in groups.items()}}
-    for name, queries in (("raw", raw), ("adapted", adapted)):
-        metrics = retrieval_recall(queries, vectors, owner)
-        hits = (queries @ axes.T * votes > 0) & valid
-        metrics["contrast_accuracy"] = round(100 * hits.sum().item() / n, 4) if n else None
-        for kind, idx in groups.items():
-            block = result["by_type"][kind]
-            total = block["pairs"]
-            block[name] = round(100 * hits[:, idx].sum().item() / total, 4) if total else None
-        result[name] = metrics
-    return result
+    return {"images": len(rows),
+            "raw": retrieval_recall(raw, vectors, owner),
+            "adapted": retrieval_recall(adapted, vectors, owner)}
 
 
 @torch.inference_mode()
