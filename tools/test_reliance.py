@@ -113,15 +113,16 @@ class RelianceTests(unittest.TestCase):
     def test_selection_and_probe(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(molab, "LOCAL", True), \
                 patch.object(molab, "RUNS", Path(tmp)), patch.object(molab, "push"), \
-                patch.object(molab, "restore", return_value="student") as restore, \
+                patch.object(molab, "restore", side_effect=AssertionError("Full state retired")), \
                 patch.object(molab, "frozen_base", side_effect=AssertionError("No baseline weights")):
             run = Path(tmp)/"flickr30k/srr-1stage-01"
             run.mkdir(parents=True)
             molab.write_json(run/"config.json", {"srr": {}})
+            (run/"best.pt").write_bytes(b"student")
             def probe(script, flags):
                 self.assertNotIn("--base", flags)
                 self.assertEqual(script, "reliance_probe.py")
-                self.assertEqual(flags[flags.index("--student")+1], "student")
+                self.assertEqual(flags[flags.index("--student")+1], str(run/"best.pt"))
                 molab.write_json(run/"validation-stress.json", {"srr":{"hard":{"metrics":{"images":3}}}})
             with patch.object(molab, "execute", side_effect=probe), \
                     patch.object(molab, "evaluate", side_effect=[{"CIDEr":64}, {"CIDEr":62}]) as ev:
@@ -133,7 +134,6 @@ class RelianceTests(unittest.TestCase):
                 molab.compare_flickr(run)
                 self.assertEqual(ev.call_count, 2)
                 self.assertEqual(ev.call_args.args[0].epoch, 2)
-                self.assertEqual(restore.call_args.args[-1], 2)
                 report = json.loads((run/"comparison.json").read_bytes())
                 self.assertEqual(report["delta_vs_repro_02"]["CIDEr"], -1)
                 self.assertEqual(report["validation_stress"]["srr"]["hard"]["images"], 3)

@@ -51,18 +51,18 @@ Khối trên đã chạy toàn bộ thí nghiệm. Bảng dưới đây dành ch
 | Kiểm tra best và các epoch đã xác minh | `bash tools/molab.sh status flickr30k repro-03` |
 | Chỉ xem log, không tạo job | `bash tools/molab.sh tail flickr30k repro-03` |
 | Chấm thêm METEOR và SPICE cho best | `bash tools/molab.sh eval flickr30k repro-03 --full` |
-| Chấm một epoch cụ thể | `bash tools/molab.sh eval flickr30k repro-03 --epoch 15` |
+| Chấm epoch cuối sau khi train xong | `bash tools/molab.sh eval flickr30k repro-03 --epoch 20` |
 
 Lịch Flickr30k mới dùng batch 256 trong 20 epoch, 566 batch mỗi epoch và 11.320 bước. Warmup giảm từ 5.000 xuống 1.041 bước để giữ tỷ lệ 9,2% của lịch gốc. Đây là cấu hình thử nghiệm tăng tốc. Dùng ID mới vì checkpoint cũ có lịch train khác. Sau từng epoch, launcher chấm 1.014 ảnh validation và chọn CIDEr cao nhất. Nếu điểm bằng nhau, giữ epoch sớm hơn. Không dừng sớm. Resume tiếp tục từ checkpoint đầy đủ mới nhất đã xác minh, kể cả khi epoch tốt nhất trước đó có điểm cao hơn.
 
 Tác giả cung cấp retrieval cho test. Riêng validation, launcher dùng ViT-B/32 có sẵn để tìm 7 caption gần nhất trong 145.000 caption train cho từng ảnh, đếm mỗi danh từ tối đa một lần mỗi caption và dùng ngưỡng 3. Đây là cách chọn checkpoint bổ sung của nhánh này. Test vẫn dùng file retrieval và entity gốc, greedy search và 1.000 ảnh test.
 
-Sau khi chốt best, launcher mới chấm test cho best, epoch 15 (mốc tương ứng tên checkpoint gốc `0014`) và epoch 20. Các điểm test không thay đổi lựa chọn best. Tại `kltnbackup:KLTNRUNS/ifcap/runs/flickr30k/repro-03/` có các file sau.
+Sau khi chốt best, launcher chấm test cho best. Với IFCap gốc, launcher chấm thêm epoch cuối nếu khác best. Các điểm test không thay đổi lựa chọn best. Tại `kltnbackup:KLTNRUNS/ifcap/runs/flickr30k/repro-03/` có các file sau.
 
-- `best.pt` chứa trọng số mô hình tốt nhất để inference. `best.json` ghi epoch, CIDEr validation, lịch sử điểm và tên checkpoint đầy đủ.
+- `best.pt` chứa trọng số tốt nhất để inference và đánh giá. `best.json` ghi epoch, CIDEr validation, lịch sử điểm và SHA-256 của `best.pt` cho run mới.
 - `validation/epoch-NNN/` chứa caption và điểm validation. `eval/epoch-NNN/flickr30k/` chứa kết quả test.
 - `comparison.json` so sánh BLEU, ROUGE-L và CIDEr với caption tác giả đã chấm lại trên cùng bộ đo. CIDEr tham chiếu là 64,5238 trên thang ×100.
-- Drive giữ cả 20 checkpoint cho resume và đánh giá từng epoch. Dự trù khoảng 45 GB ngoài bộ dữ liệu chung. Việc chấm validation mỗi epoch sẽ tốn thêm thời gian.
+- Run mới dùng `retention=best-and-latest-v1`. Chỉ giữ một checkpoint đầy đủ `epoch-NNN.pt` để resume, cùng `best.pt` để đánh giá. Script xóa vĩnh viễn các checkpoint đầy đủ cũ trong chính run đó sau khi xác minh bản mới, hoàn tất validation và đối chiếu checksum trên Drive. Vẫn giữ file JSON và checksum nhỏ của từng epoch. Các epoch đã dọn không còn dùng để resume. Với SRR, hai file trọng số chiếm khoảng 2,74 GB, cần thêm khoảng 2,06 GB tạm thời khi sao lưu.
 
 ## Các lệnh khác trong thư mục src của SHA đã chọn
 
@@ -93,7 +93,7 @@ NoCaps chỉ dùng để đánh giá. Với run ID và không có `--epoch`, l�
 
 Batch của COCO là 80 và Flickr30k là 256. Giữ LR 2e-5, seed 30, AMP và k bằng 5. Launcher thử một batch trong tiến trình riêng trước khi train. Mỗi epoch ghi model, optimizer, scheduler, AMP, trạng thái ngẫu nhiên và loss. Chỉ checkpoint có marker sau khi sao lưu và kiểm tra mới được chọn để resume. Nếu bị ngắt giữa epoch, phần dở của epoch đó sẽ chạy lại. Run hoàn tất được bỏ qua. Dùng ID khác khi đổi code hoặc cấu hình và tránh chạy cùng ID trên hai máy.
 
-- Drive lưu các epoch đã kiểm tra, SHA, tham số, phiên bản thư viện, log và kết quả eval của run tại `kltnbackup:KLTNRUNS/ifcap/runs/<dataset>/<run_id>/`.
+- Drive lưu checkpoint đầy đủ mới nhất, SHA, tham số, phiên bản thư viện, log và kết quả eval tại `kltnbackup:KLTNRUNS/ifcap/runs/<dataset>/<run_id>/`. COCO chỉ dùng checkpoint cuối vì launcher không chọn best trên validation cho COCO.
 - Ổ tạm Molab giữ checkpoint gần nhất trong quá trình train. Log chung COCO của lệnh all nằm tại `/marimo/ifcap/logs/coco/baseline-01.log`.
 - Có thể kiểm tra cơ chế resume trên CPU bằng `python tools/test_resume.py` trong môi trường đã có torch và numpy.
 

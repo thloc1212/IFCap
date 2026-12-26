@@ -98,6 +98,43 @@ class AllTests(unittest.TestCase):
         path.with_suffix(".ok").write_text(molab.digest(path))
         path.with_suffix(".json").write_text("{}")
 
+    def test_rotation_checks_exact_run_and_hashes(self):
+        import json
+        run = self.run_dir
+        run.mkdir(parents=True)
+        self.checkpoint(1)
+        self.checkpoint(2)
+        latest = run / "epoch-002.pt"
+        best = run / "best.pt"
+        best.write_bytes(b"best")
+        (run / "labels-001.pt").write_bytes(b"label cache")
+        (run / "epoch-003.pt").write_bytes(b"incomplete")
+        molab.write_json(run / "best.json", {"epoch": 1, "history": [1, 2], "sha256": molab.digest(best)})
+        rows = [{"Name": p.name, "Hashes": {"sha256": molab.digest(p)}} for p in run.iterdir()]
+        deleted = []
+        def remote(cmd, path, *args):
+            if cmd == "lsjson":
+                self.assertEqual(path, molab.remote_dir(run))
+                return json.dumps(rows)
+            self.assertEqual(cmd, "deletefile")
+            self.assertEqual(args, ("--drive-use-trash=false",))
+            deleted.append(path)
+        with patch.object(molab, "LOCAL", False), patch.object(molab, "rc", side_effect=remote):
+            molab.write_json(run / "config.json", {})
+            molab.prune_checkpoints(run, latest)
+            molab.write_json(run / "config.json", {"retention": molab.RETENTION})
+            for p in (latest, best):
+                hashes = next(r["Hashes"] for r in rows if r["Name"] == p.name)
+                hashes["sha256"] = "bad"
+                with self.assertRaises(SystemExit):
+                    molab.prune_checkpoints(run, latest)
+                hashes["sha256"] = molab.digest(p)
+            self.assertEqual(deleted, [])
+            molab.prune_checkpoints(run, latest)
+            self.assertEqual(deleted, [molab.remote_dir(run) + "/epoch-001.pt"])
+            self.assertTrue(all(p.exists() for p in [latest, best, run / "labels-001.pt",
+                                                     run / "epoch-001.json", run / "epoch-003.pt"]))
+
     def test_failed_setup_never_starts_training(self):
         with patch.object(molab, "setup_data", side_effect=RuntimeError("offline")), \
                 patch.object(molab, "execute") as train:

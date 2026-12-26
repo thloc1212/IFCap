@@ -23,6 +23,7 @@ CPUL_BASE = {"run": "repro-02", "epoch": 17,
              "sha256": "c795c5163c393325a3575f3c4e5f9d3530c2525888ec3c7a7bc5fb80d70a7931"}
 JOINT_EPOCHS = 10
 SRR_EPOCHS = EPOCHS["flickr30k"]
+RETENTION = "best-and-latest-v1"
 # Fast test scores from repro-02/comparison.json, validation winner epoch 17.
 # Reporting only, so an independent run never needs the previous run directory.
 REPRO_02_TEST = {"BLEU-1": 66.943, "BLEU-2": 48.5025, "BLEU-3": 33.8823,
@@ -134,6 +135,60 @@ def restore(run, names, epoch=None):
     return fetch(run, stem + ".pt", checksum)
 
 
+def best_weights(run, best):
+    # Older best.json files named the original full checkpoint even though
+    # the inference export was already published separately as best.pt.
+    return fetch(run, "best.pt", best.get("sha256"))
+
+
+def prune_checkpoints(run, latest):
+    """Rotate only this run's verified full states. Keep metrics and hashes."""
+    config = run / "config.json"
+    if not config.is_file() or json.loads(config.read_bytes()).get("retention") != RETENTION:
+        return
+    if (run.parent.parent != RUNS or run.parent.name not in EPOCHS or latest.parent != run
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", run.name)):
+        raise ValueError("Invalid retention scope")
+    if LOCAL:
+        names = listing(run)
+    else:
+        rows = json.loads(rc("lsjson", remote_dir(run), "--files-only", "--hash", "--max-depth", "1"))
+        files = {row["Name"]: row for row in rows}
+        if len(files) != len(rows):
+            raise SystemExit("Duplicate remote filenames. Checkpoints left intact.")
+        names = set(files)
+    verified = verified_epochs(names)
+    if not verified or latest.name != verified[-1] + ".pt":
+        raise SystemExit("Latest verified epoch mismatch. Checkpoints left intact.")
+    if len(verified) == 1:
+        return
+    # publish() checks the upload before creating the marker. On resume,
+    # restore() checks the same hash before validation or rotation.
+    expected = {latest.name: latest.with_suffix(".ok").read_text().strip()}
+    if run.parent.name == "flickr30k":
+        best = json.loads((run / "best.json").read_bytes())
+        if len(best["history"]) != int(latest.stem[-3:]) or "best.json" not in names:
+            raise SystemExit("Validation incomplete. Checkpoints left intact.")
+        expected["best.pt"] = best["sha256"]
+    for name, checksum in expected.items():
+        if name not in names or not re.fullmatch("[a-f0-9]{64}", checksum):
+            raise SystemExit(f"Missing {name} or checksum. Checkpoints left intact.")
+        actual = digest(run / name) if LOCAL else files[name].get("Hashes", {}).get("sha256")
+        if not actual:
+            # Some rclone builds only expose MD5 for Drive. Check the local
+            # SHA-256 and compare against Drive using its available hash.
+            fetch(run, name, checksum)
+            rc("check", str(run), remote_dir(run), "--one-way", "--include", "/" + name)
+        elif actual != checksum:
+            raise SystemExit(f"Unverified {name}. Checkpoints left intact.")
+    for stem in verified[:-1]:
+        path = run / (stem + ".pt")
+        if not LOCAL:
+            rc("deletefile", remote_dir(run) + "/" + path.name, "--drive-use-trash=false")
+        path.unlink(missing_ok=True)
+        print("Retired full checkpoint:", path.name, flush=True)
+
+
 def sync_epoch(path):
     run = path.parent
     if run.parent.parent != RUNS or not re.fullmatch(r"epoch-\d{3}\.pt", path.name):
@@ -146,11 +201,7 @@ def sync_epoch(path):
     print("Checkpoint verified:", path.name, flush=True)
     if run.parent.name == "flickr30k":
         validate_flickr(run, path)
-    # Drive keeps every epoch, the disposable GPU disk only needs the latest.
-    if not LOCAL:
-        previous = run / f"epoch-{int(path.stem[-3:]) - 1:03d}.pt"
-        if previous.is_file() and previous.with_suffix(".ok").is_file():
-            previous.unlink()
+    prune_checkpoints(run, path)
 
 
 def training_flags(ds):
@@ -204,7 +255,7 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False):
         print("Resuming" if resume else "New run", run.name, flush=True)
         setup_data(ds)
     epochs = JOINT_EPOCHS if joint else EPOCHS[ds]
-    config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0"}
+    config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "retention": RETENTION}
     extra = ["--out_dir", str(run)]
     if srr:
         epochs = SRR_EPOCHS
@@ -257,6 +308,7 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False):
             if ds == "flickr30k":
                 # A session can stop between checkpoint verification and validation.
                 validate_flickr(run, checkpoint)
+            prune_checkpoints(run, checkpoint)
             extra += ["--resume_state", str(checkpoint)]
     else:
         if names or any(run.iterdir()):
@@ -335,7 +387,7 @@ def validation_flags(ds, checkpoint, out, *, validation=False, cpul=False, thres
 def select_best(history):
     """Keep the earliest epoch on a tie. Only validation enters this decision."""
     winner = max(history, key=lambda item: item["val_cider"])
-    return {**winner, "checkpoint": f"epoch-{winner['epoch']:03d}.pt", "history": history}
+    return {**winner, "checkpoint": "best.pt", "history": history}
 
 
 def repetition_stats(predictions):
@@ -351,7 +403,8 @@ def repetition_stats(predictions):
 def validate_flickr(run, checkpoint):
     epoch = int(checkpoint.stem.split("-")[1])
     index = run / "best.json"
-    history = json.loads(index.read_bytes())["history"] if index.exists() else []
+    previous = json.loads(index.read_bytes()) if index.exists() else {"history": []}
+    history = previous["history"]
     if len(history) == epoch:
         return
     if [row["epoch"] for row in history] != list(range(1, epoch)):
@@ -380,14 +433,16 @@ def validate_flickr(run, checkpoint):
     best = select_best(history)
     push(out, "eval-config.json", pred.name, metrics.name)
     if best["epoch"] == epoch:
-        # Export model-only weights for inference. The full checkpoint stays available
-        # for exact epoch-boundary resume even when a later epoch performs worse.
+        # Export model-only weights independently of the rotating resume state.
         import torch
         state = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
         tmp = run / "best.pt.part"
         torch.save(state["model"], tmp)
         os.replace(tmp, run / "best.pt")
         push(run, "best.pt")
+        best["sha256"] = digest(run / "best.pt")
+    else:
+        best["sha256"] = previous["sha256"]
     write_json(index, best)
     push(run, index.name)
     print(f"Epoch {epoch}: validation CIDEr {scores['CIDEr']:.4f} | "
@@ -408,7 +463,7 @@ def compare_flickr(run):
     report = {"selected_by": "validation CIDEr", "best_epoch": best["epoch"],
               "author_test_x100": reference, "test": {}}
     adapted = is_cpul(run) or joint or is_srr(run)
-    epochs = [best["epoch"]] if adapted else [best["epoch"], 15, expected]
+    epochs = [best["epoch"]] if adapted else [best["epoch"], expected]
     for epoch in dict.fromkeys(epochs):
         args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
                                   epoch=epoch, full=False, debug=False)
@@ -429,7 +484,7 @@ def compare_flickr(run):
             print("Difference vs repro-02:", report["delta_vs_repro_02"])
         print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
     if is_srr(run):
-        selected = restore(run, listing(run), best["epoch"])
+        selected = best_weights(run, best)
         probe = run / "validation-stress.json"
         execute("reliance_probe.py", ["--student", str(selected),
                 "--device", DEVICE, "--language_model", str(MODELS / "gpt2"),
@@ -455,11 +510,18 @@ def evaluate(args, run):
     else:
         if args.run_id:
             epoch = args.epoch
-            if ds == "flickr30k" and epoch is None:
-                epoch = read_best(run)["epoch"]
+            names = listing(run)
+            best = read_best(run) if ds == "flickr30k" and "best.json" in names else None
+            if ds == "flickr30k" and epoch is None and not best:
+                raise SystemExit("No validation winner available yet")
+            if best and epoch in (None, best["epoch"]):
+                epoch = best["epoch"]
                 print("Best validation checkpoint, epoch", epoch)
-            checkpoint = restore(run, listing(run), epoch)
-            out = run / "eval" / checkpoint.stem / ds
+                checkpoint = best_weights(run, best)
+            else:
+                checkpoint = restore(run, names, epoch)
+            stem = f"epoch-{epoch:03d}" if epoch is not None else checkpoint.stem
+            out = run / "eval" / stem / ds
         else:
             out = HOME / "baseline" / ds / revision()
         if args.debug:
