@@ -35,7 +35,9 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" -c 'import torch, torchvision, clip, pandas, transformers; from transformers import AdamW; assert torch.cuda.is_available(); print(torch.__version__,transformers.__version__)'
     "$py" src/main.py --help >/dev/null
     "$py" src/validation.py --help >/dev/null
-    if [[ " $* " == *" --cpul "* ]]; then
+    if [[ " $* " == *" --binding "* ]]; then
+        "$py" src/binding_run.py --help >/dev/null
+    elif [[ " $* " == *" --cpul "* ]]; then
         "$py" src/cpul_train.py --help >/dev/null
     elif [[ " $* " == *" --srr "* ]]; then
         "$py" src/reliance_train.py --help >/dev/null
@@ -45,6 +47,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     fi
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     echo "Background run + tail: bash tools/molab.sh all flickr30k repro-03"
+    echo "Semantic binding: bash tools/molab.sh all flickr30k binding-01 --binding"
     echo "Single-stage SRR: bash tools/molab.sh all flickr30k srr-1stage-02 --srr"
     echo "CPUL on frozen repro-02: bash tools/molab.sh all flickr30k cpul-01 --cpul"
     echo "Joint fine-tuning: bash tools/molab.sh all flickr30k cpul-2stage-01 --joint"

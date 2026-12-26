@@ -30,6 +30,19 @@ REPRO_02_TEST = {"BLEU-1": 66.943, "BLEU-2": 48.5025, "BLEU-3": 33.8823,
                  "BLEU-4": 23.0624, "ROUGE-L": 48.5905, "CIDEr": 63.0}
 
 
+def is_binding(run):
+    path = run / "config.json"
+    return path.is_file() and "binding" in json.loads(path.read_bytes())
+
+
+def binding_flags(split="train", checkpoint=None, out=None):
+    flags = ["--device", DEVICE, "--language_model", str(MODELS / "gpt2"), "--split", split]
+    if split == "train":
+        return flags + ["--bs", str(BATCH_SIZE["flickr30k"]), "--epochs", str(EPOCHS["flickr30k"]),
+                        "--lr", "2e-5"]
+    return flags + ["--checkpoint", str(checkpoint), "--out_dir", str(out), "--bs", "64"]
+
+
 def reliance_flags():
     return ["--device", DEVICE,
             "--language_model", str(MODELS / "gpt2"), "--bs", str(BATCH_SIZE["flickr30k"]),
@@ -239,7 +252,7 @@ def setup_data(ds):
         flickr_val.build()
 
 
-def train(ds, run, resume, cpul=False, joint=False, srr=False):
+def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False):
     automatic = resume is None
     names = listing(run)
     print("Results:", run if LOCAL else remote_dir(run), flush=True)
@@ -253,11 +266,22 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False):
         if names and not resume:
             raise SystemExit("Incomplete run metadata. Check the run directory before reusing this ID.")
         print("Resuming" if resume else "New run", run.name, flush=True)
-        setup_data(ds)
+        if binding:
+            prepare()  # Lookup is online, no legacy top-7 JSON needed.
+        else:
+            setup_data(ds)
     epochs = JOINT_EPOCHS if joint else EPOCHS[ds]
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "retention": RETENTION}
     extra = ["--out_dir", str(run)]
-    if srr:
+    if binding:
+        flags = binding_flags()
+        schedule = "5% warmup + cosine"
+        config["binding"] = {"stages": 1, "gpt": "pretrained", "mapping": "random", "loss": "CE",
+                             "seed": 30, "scales": [7, 64, 256, 1024], "slots": 16, "min_df": 5,
+                             "rank_exponent": -0.75, "noise_variance": .016}
+        script = "binding_run.py"
+        print("Single-stage binding memory: new mapping, CE, online retrieval from train texts.", flush=True)
+    elif srr:
         epochs = SRR_EPOCHS
         flags = reliance_flags()
         schedule = "5% warmup + cosine"
@@ -283,7 +307,9 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False):
         extra = ["--state_dir", str(run), "--out_dir", str(run)]
         script = "main.py"
     config["flags"] = flags
-    if ds == "flickr30k":
+    if binding:
+        config.update(selection="max validation CIDEr x100", retrieval="online train-only")
+    elif ds == "flickr30k":
         if not all((DATA / "annotations" / folder / flickr_val.NAME).is_file()
                    for folder in ("retrieved_sentences", "retrieved_entity")):
             raise SystemExit("Run bash tools/molab.sh setup flickr30k first.")
@@ -411,10 +437,11 @@ def validate_flickr(run, checkpoint):
         raise SystemExit("Incomplete validation history. Check the run ID and Drive files.")
     out = run / "validation" / checkpoint.stem
     out.mkdir(parents=True, exist_ok=True)
-    flags = validation_flags("flickr30k", checkpoint, out, validation=True,
-                             cpul=is_cpul(run), joint=is_joint(run))
+    binding = is_binding(run)
+    flags = binding_flags("val", checkpoint, out) if binding else validation_flags(
+        "flickr30k", checkpoint, out, validation=True, cpul=is_cpul(run), joint=is_joint(run))
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
-    execute("validation.py", flags)
+    execute("binding_run.py" if binding else "validation.py", flags)
     pred = out / "flickr30k_generated_captions.json"
     flickr_val.check_predictions(pred, "val")
     metrics = out / "metrics-fast.json"
@@ -422,7 +449,7 @@ def validate_flickr(run, checkpoint):
                    cwd=DATA, check=True)
     scores = json.loads(metrics.read_bytes())["scores_x100"]
     history.append({"epoch": epoch, "val_cider": scores["CIDEr"], "scores_x100": scores})
-    if is_srr(run):
+    if binding or is_srr(run):
         stats = repetition_stats(json.loads(pred.read_bytes()))
         history[-1]["repetition"] = stats
         print(f"Validation repetition: repeat5={stats['repeat5']}/{stats['images']} "
@@ -449,6 +476,32 @@ def validate_flickr(run, checkpoint):
           f"best epoch {best['epoch']}, CIDEr {best['val_cider']:.4f}", flush=True)
 
 
+def binding_swap(run, best):
+    """Post-selection sensitivity diagnostic. Never used for training or selection."""
+    out = run / "validation-swap"
+    out.mkdir(exist_ok=True)
+    flags = binding_flags("val", best_weights(run, best), out) + ["--swap"]
+    write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
+    execute("binding_run.py", flags)
+    pred = out / "flickr30k_generated_captions.json"
+    flickr_val.check_predictions(pred, "val")
+    metrics = out / "metrics-fast.json"
+    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics)],
+                   cwd=DATA, check=True)
+    clean = fetch(run / "validation" / f"epoch-{best['epoch']:03d}", pred.name)
+    original = {r["image_name"]: r for r in json.loads(clean.read_bytes())}
+    rows = json.loads(pred.read_bytes())
+    affected = [r for r in rows if r["swapped_edges"]]
+    scores = json.loads(metrics.read_bytes())["scores_x100"]
+    result = {"images": len(rows), "images_swapped": len(affected),
+              "changed_on_swapped": sum(r["prediction"] != original[r["image_name"]]["prediction"]
+                                        for r in affected),
+              "scores_x100": scores, "clean_minus_swap_cider": round(best["val_cider"] - scores["CIDEr"], 4)}
+    push(out, pred.name, metrics.name, "eval-config.json")
+    print("Validation binding sensitivity:", result, flush=True)
+    return result
+
+
 def compare_flickr(run):
     """Freeze the validation choice before scoring any test predictions."""
     best = json.loads((run / "best.json").read_bytes())
@@ -462,7 +515,8 @@ def compare_flickr(run):
                                             run_id=None, full=False, debug=False), run)
     report = {"selected_by": "validation CIDEr", "best_epoch": best["epoch"],
               "author_test_x100": reference, "test": {}}
-    adapted = is_cpul(run) or joint or is_srr(run)
+    binding = is_binding(run)
+    adapted = is_cpul(run) or joint or is_srr(run) or binding
     epochs = [best["epoch"]] if adapted else [best["epoch"], expected]
     for epoch in dict.fromkeys(epochs):
         args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
@@ -470,7 +524,7 @@ def compare_flickr(run):
         actual = evaluate(args, run)
         delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
         report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
-        if is_srr(run):
+        if binding or is_srr(run):
             scores = REPRO_02_TEST
         elif adapted:
             base = RUNS / "flickr30k" / CPUL_BASE["run"]
@@ -483,6 +537,8 @@ def compare_flickr(run):
             report["delta_vs_repro_02"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
             print("Difference vs repro-02:", report["delta_vs_repro_02"])
         print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
+    if binding:
+        report["binding_swap_validation"] = binding_swap(run, best)
     if is_srr(run):
         selected = best_weights(run, best)
         probe = run / "validation-stress.json"
@@ -534,12 +590,13 @@ def evaluate(args, run):
         if cpul:
             row = next(r for r in read_best(run)["history"] if r["epoch"] == epoch)
             threshold = row["selection"]["threshold"]
-        flags = validation_flags(ds, checkpoint, out, cpul=cpul, threshold=threshold,
-                                 joint=bool(args.run_id and is_joint(run)))
+        binding = bool(args.run_id and is_binding(run))
+        flags = binding_flags("test", checkpoint, out) if binding else validation_flags(
+            ds, checkpoint, out, cpul=cpul, threshold=threshold, joint=bool(args.run_id and is_joint(run)))
         if args.debug:
             flags.append("--debug")
         write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
-        execute("validation.py", flags)
+        execute("binding_run.py" if binding else "validation.py", flags)
         pred = out / (("overall" if ds == "nocaps" else ds) + "_generated_captions.json")
         if args.debug:
             print("One-image prediction:", pred)
@@ -571,6 +628,7 @@ def main():
     parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
     parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--binding", action="store_true", help="Single-stage semantic binding memory")
     mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
     mode.add_argument("--joint", action="store_true", help="Jointly fine-tune IFCap and CPUL")
     mode.add_argument("--srr", action="store_true", help="Single-stage SRR with a new mapping network")
@@ -578,6 +636,9 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
     args = parser.parse_args()
     cmd, ds = args.command, args.dataset
+    if args.binding and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
+                         or not (args.run_id or "").startswith("binding-")):
+        parser.error("Use --binding with a dedicated Flickr30k binding-* run ID")
     if args.srr and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                      or args.run_id == CPUL_BASE["run"]):
         parser.error("Use --srr with a separate Flickr30k training run ID.")
@@ -600,7 +661,7 @@ def main():
         return
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
     if cmd == "auto":
-        train(ds, run, resume=None, cpul=args.cpul, joint=args.joint, srr=args.srr)
+        train(ds, run, resume=None, cpul=args.cpul, joint=args.joint, srr=args.srr, binding=args.binding)
     elif cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
@@ -617,7 +678,7 @@ def main():
     elif cmd in ("eval", "score"):
         evaluate(args, run)
     else:
-        train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint, srr=args.srr)
+        train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint, srr=args.srr, binding=args.binding)
 
 
 if __name__ == "__main__":

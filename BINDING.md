@@ -1,0 +1,20 @@
+# Bộ nhớ cặp từ trên Flickr30k
+
+Dùng [launcher Molab](MOLAB.md) với `bash tools/molab.sh all flickr30k binding-01 --binding`. Đổi ID thành một tên mới bắt đầu bằng `binding-` khi chạy thí nghiệm khác. Resume dùng cùng ID, SHA và cờ. Lệnh đặt worker chạy nền và mở tail. Khi tail đã hiện, Ctrl+C đóng trình xem log.
+
+## Mô hình
+
+- Một stage. GPT-2 pretrained được cập nhật cùng mapping và nhánh đọc cặp khởi tạo mới. Không nạp checkpoint captioner. Chỉ dùng CE trên token đích. Chưa dùng loss hoán đổi vì chưa xác định đủ độ phủ của nhãn. Không dùng output IFCap, SRR hay CPUL. Hai hàm encode và clean_loss trong reliance.py và hàm greedy trong reliance_probe.py được tái sử dụng cho thao tác GPT-2 chung.
+- Dùng feature CLIP ViT-B/32 có sẵn. Giữ câu đầu tiên sau khi gộp trùng theo casefold và khoảng trắng, còn 144.481 caption train trong bản release hiện tại. Không dùng nhóm ảnh train. Query là vector text chuẩn hóa, cộng nhiễu Gaussian phương sai 0,016 rồi chuẩn hóa lại khi train. Khi suy luận, query lấy từ vector ảnh chuẩn hóa.
+- Cả hai phía tìm 1.024 hàng xóm cosine trên cùng kho text ngay trong batch. Khi train loại chính hàng đích và trừ nó khỏi số đếm nền. Dùng 5 vector câu đầu cho mapping IFCap và danh từ có mặt trong ít nhất 3/7 câu đầu cho hard prompt. Tối đa 10 danh từ. Không dùng JSON retrieval cũ, không đưa danh từ trực tiếp từ caption đích vào hard prompt. Từ điển cặp được tạo một lần mỗi lần nạp kho train.
+- Tách từ tiếng Anh bằng regex. Dùng danh từ có sẵn trong file train, danh sách màu và động từ dạng -ing trong [binding.py](src/binding.py). Lấy ba mẫu có thứ tự gồm màu–danh từ, danh từ–hành động và hành động–danh từ. Cho phép bỏ qua một số từ chức năng. Đây là heuristic, không đảm bảo đúng quan hệ ngữ pháp. Chỉ giữ cặp xuất hiện trong ít nhất 5 caption train khác nhau. Phiên bản dữ liệu hiện tại có 3.503 loại cặp.
+- Mỗi từ đầu, từ cuối và cặp có 6 đặc trưng. Ba số đếm theo sự hiện diện ở top 7, 64, 256 qua log1p, tần suất có trọng số trong top 1.024 nhân 100, log(1 + tần suất có trọng số / tần suất nền) và âm log tần suất nền. Trọng số hạng là r^(−0,75) chuẩn hóa tổng 1. Tần suất nền dùng (df+1)/(N+2).
+- Chọn tối đa 16 cặp theo p × (1 + log(1 + p / nền)) × (1 + min(đếm top 256, 3) / 3), trong đó p là tần suất có trọng số. Ẩn vị trí không có bằng chứng. Hai đầu cặp dùng trung bình embedding subtoken GPT-2 pretrained cố định, mỗi vai trò có phép chiếu riêng. Nối hai vector, tích từng chiều và vector thống kê. MLP tạo token 768 chiều. 10 soft token từ mapping IFCap đọc các cặp bằng attention 8 head và cập nhật residual với hệ số học được khởi tạo 0,1. Luôn có một vị trí trống, hàng hoàn toàn trống giữ nguyên soft token.
+- Seed 30, batch 256, 20 epoch, AdamW lr 2e-5, weight decay 0,01, warmup 5% sau đó cosine, clip gradient norm 1. BF16 nếu GPU hỗ trợ. Smoke batch có kiểm tra gradient ở nhánh cặp và không được giữ lại.
+
+## Đánh giá
+
+- Theo dõi CE, số cặp trung bình, tỷ lệ mẫu có ít nhất một cặp, hệ số residual và số caption lặp từ. Coverage là tỷ lệ có cặp ứng viên, không phải tỷ lệ cặp đúng.
+- Sau mỗi epoch chọn best theo CIDEr trên 1.014 ảnh validation không can thiệp. Giữ best.pt và checkpoint đầy đủ mới nhất đã xác minh để resume. Chấm fast một lần cho best trên 1.000 ảnh test và so với caption tác giả cùng điểm lưu của repro-02. Dùng greedy theo nhóm độ dài, tối đa 64 token.
+- Sau khi chọn best, chấm thêm cùng checkpoint trên validation với hoán đổi đầu phải của các cặp cùng loại có hai đầu khác nhau. Đặc trưng riêng của đầu phải đi theo từ, đặc trưng chung của cặp giữ tại vị trí cũ. Giữ nguyên các câu và hard prompt. Đây là phép gây nhiễu đầu vào, không phải huấn luyện thêm hay đối chứng nhân quả. Số ảnh được hoán đổi, số caption thay đổi và chênh lệch CIDEr sạch trừ hoán đổi nằm trong `comparison.json` ở mục `binding_swap_validation`.
+- `validation/epoch-NNN/`, `eval/epoch-NNN/flickr30k/` và `validation-swap/` lưu prediction cùng danh sách cặp và metrics. Reference chỉ được ghép vào kết quả sau khi sinh câu để chấm. Cần đối chứng cùng lịch train và cùng pipeline retrieval nếu muốn kết luận hiệu quả riêng của nhánh cặp.
