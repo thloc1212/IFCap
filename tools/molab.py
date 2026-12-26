@@ -1,5 +1,6 @@
 """IFCap on a disposable GPU instance. Run via tools/molab.sh."""
 import argparse
+from collections import Counter
 from importlib import metadata
 import json
 import os
@@ -31,8 +32,8 @@ REPRO_02_TEST = {"BLEU-1": 66.943, "BLEU-2": 48.5025, "BLEU-3": 33.8823,
 def reliance_flags():
     return ["--device", DEVICE,
             "--language_model", str(MODELS / "gpt2"), "--bs", str(BATCH_SIZE["flickr30k"]),
-            "--epochs", str(SRR_EPOCHS), "--gpt_lr", "2e-5", "--mapping_lr", "1e-4",
-            "--pairs", "64", "--weight", "0.1"]
+            "--epochs", str(SRR_EPOCHS), "--gpt_lr", "2e-5", "--mapping_lr", "2e-5",
+            "--pairs", "64", "--weight", "0.01"]
 
 
 def is_srr(run):
@@ -210,7 +211,7 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False):
         flags = reliance_flags()
         schedule = "5% warmup + cosine"
         config["srr"] = {"stages": 1, "gpt": "pretrained", "mapping": "random",
-                         "epochs": epochs, "seed": 30}
+                         "aux_gradient": "mapping_only", "epochs": epochs, "seed": 30}
         script = "reliance_train.py"
         print("Single-stage SRR: pretrained GPT-2 + new mapping, CE and SRR from epoch 1.", flush=True)
     elif joint:
@@ -337,6 +338,16 @@ def select_best(history):
     return {**winner, "checkpoint": f"epoch-{winner['epoch']:03d}.pt", "history": history}
 
 
+def repetition_stats(predictions):
+    repeated = single = 0
+    for row in predictions:
+        words = row["prediction"].split()
+        counts = Counter(words)
+        repeated += max(counts.values(), default=0) >= 5
+        single += len(words) > 1 and len(counts) == 1
+    return {"images": len(predictions), "repeat5": repeated, "single_word_loop": single}
+
+
 def validate_flickr(run, checkpoint):
     epoch = int(checkpoint.stem.split("-")[1])
     index = run / "best.json"
@@ -358,6 +369,11 @@ def validate_flickr(run, checkpoint):
                    cwd=DATA, check=True)
     scores = json.loads(metrics.read_bytes())["scores_x100"]
     history.append({"epoch": epoch, "val_cider": scores["CIDEr"], "scores_x100": scores})
+    if is_srr(run):
+        stats = repetition_stats(json.loads(pred.read_bytes()))
+        history[-1]["repetition"] = stats
+        print(f"Validation repetition: repeat5={stats['repeat5']}/{stats['images']} "
+              f"single_word_loop={stats['single_word_loop']}/{stats['images']}", flush=True)
     if is_cpul(run):
         history[-1]["selection"] = json.loads((out / "selection.json").read_bytes())
         push(out, "selection.json")

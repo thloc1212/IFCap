@@ -24,13 +24,22 @@ def batch_loss(model, tok, q, rt, hard, targets, pairs, bank, weight):
     ce = clean_loss(model, tok, q, rt, hard, targets)
     use = resist = ce.new_zeros(())
     if pairs and weight:
+        # The CE graph already owns its GPT gradients. Build the SRR graph
+        # with constant GPT weights, including the tied embedding / output head.
+        # no_grad() would also cut the path back into the soft prompt.
+        training = model.training
+        trainable = [p for p in model.gpt.parameters() if p.requires_grad]
         model.eval()
         try:
+            for p in trainable:
+                p.requires_grad_(False)
             views = contexts(q, rt, hard, pairs, bank)
             scores = targeted_scores(model, tok, *views, targets, pairs)
             use, resist = reliance_loss(*scores)
         finally:
-            model.train()
+            for p in trainable:
+                p.requires_grad_(True)
+            model.train(training)
     return ce + weight * (use + resist), ce, use, resist
 
 
@@ -65,6 +74,8 @@ def train(args):
         norm = norm.half()
     print("Single-stage SRR: train captions", len(ids), "eligible for paired loss", sum(map(bool, choices)),
           "batch", args.bs, "BF16", bf16, flush=True)
+    print(f"CE -> GPT-2 + mapping, SRR -> mapping only, weight={args.weight}, "
+          f"GPT lr={args.gpt_lr}, mapping lr={args.mapping_lr}", flush=True)
     encoder, _ = clip.load("ViT-B/32", device=device, download_root=os.getenv("IFCAP_CLIP_DIR"))
     bank = text_bank(encoder.eval(), device)
     del encoder
@@ -100,7 +111,8 @@ def train(args):
             ix = indices.tolist()
             pairs = choose_pairs([choices[j] for j in ix], counts, args.pairs)
             targets = [ids[j] for j in ix]
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
+            # Never reuse a trainable BF16 cast across the two gradient policies.
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16, cache_enabled=False):
                 losses = batch_loss(model, tok, q, text[near[:, :5]], anchors, targets,
                                     pairs, bank, args.weight)
             if args.smoke and not pairs:

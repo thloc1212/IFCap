@@ -84,6 +84,32 @@ class RelianceTests(unittest.TestCase):
         self.assertGreater(self.model.mapping_network.linear.weight.grad.norm(), 0)
         self.assertGreater(self.model.gpt.lm_head.weight.grad.norm(), 0)
 
+    def test_only_mapping_receives_auxiliary_gradients(self):
+        m = self.model.train()
+        for bf16 in (False, True):
+            with self.subTest(bf16=bf16):
+                m.zero_grad(set_to_none=True)
+                with torch.autocast("cpu", enabled=bf16, dtype=torch.bfloat16, cache_enabled=False):
+                    total, ce, use, resist = batch_loss(
+                        m, self.tok, self.q, self.rt, self.prompts, self.y, self.pairs, self.bank, .01)
+                gpt = list(m.gpt.parameters())
+                aux = torch.autograd.grad(use + resist, [*gpt, m.mapping_network.linear.weight],
+                                          allow_unused=True, retain_graph=True)
+                self.assertTrue(all(t is None for t in aux[:-1]))
+                self.assertGreater(aux[-1].norm().item(), 0)
+                expected = torch.autograd.grad(ce, gpt, retain_graph=True)
+                total.backward()
+                for param, grad in zip(gpt, expected):
+                    torch.testing.assert_close(param.grad, grad, rtol=0, atol=0)
+                self.assertGreater(m.gpt.lm_head.weight.grad.norm(), 0)
+
+    def test_mapping_only_settings(self):
+        flags = molab.reliance_flags()
+        self.assertEqual([float(flags[flags.index(k)+1]) for k in
+                          ("--weight", "--gpt_lr", "--mapping_lr")], [.01, 2e-5, 2e-5])
+        rows = [{"prediction": p} for p in (" dog dog dog dog dog", "A dog.", "", "a a")]
+        self.assertEqual(molab.repetition_stats(rows), {"images": 4, "repeat5": 1, "single_word_loop": 2})
+
     def test_selection_and_probe(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(molab, "LOCAL", True), \
                 patch.object(molab, "RUNS", Path(tmp)), patch.object(molab, "push"), \

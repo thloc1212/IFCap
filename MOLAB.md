@@ -1,6 +1,6 @@
 # Chạy IFCap trên Molab
 
-[Selective Retrieval Reliance](SRR.md) train một giai đoạn từ GPT-2 pretrained và mapping mới. Đặt `RUN_ID=srr-1stage-01` và dùng `bash tools/molab.sh all flickr30k srr-1stage-01 --srr`.
+[Selective Retrieval Reliance](SRR.md) train một giai đoạn từ GPT-2 pretrained và mapping mới. Đặt `RUN_ID=srr-1stage-02` và dùng `bash tools/molab.sh all flickr30k srr-1stage-02 --srr`.
 
 Để fine-tune chung GPT-2, mapping và CPUL, xem [CPUL Joint](JOINT.md) với run `cpul-2stage-01` và cờ `--joint`.
 

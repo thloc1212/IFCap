@@ -195,6 +195,37 @@ class AllTests(unittest.TestCase):
                 check_previous(self.base)
         check_previous(self.base)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses Linux process groups")
+    def test_stop_srr_is_targeted_and_idempotent(self):
+        from stop_srr import stop
+        import signal
+        import time
+        src = self.base / "src-test"
+        (src / "tools").mkdir(parents=True)
+        (src / "tools/molab.py").write_text(
+            'import subprocess, sys, pathlib\n'
+            'p = subprocess.Popen(["sleep", "45"])\n'
+            'pathlib.Path(sys.argv[3]).touch()\np.wait()\n')
+        workers = []
+        try:
+            for name in ("srr-1stage-01", "srr-1stage-02"):
+                workers.append(subprocess.Popen([sys.executable, "tools/molab.py", "auto", "flickr30k",
+                                                 name, "--srr"], cwd=src, start_new_session=True))
+                for _ in range(100):
+                    if (src / name).exists():
+                        break
+                    time.sleep(.02)
+                self.assertTrue((src / name).exists())
+            for _ in range(2):
+                stop(self.base, "srr-1stage-01", timeout=3)
+            self.assertEqual(workers[0].wait(timeout=2), -signal.SIGTERM)
+            self.assertIsNone(workers[1].poll())
+        finally:
+            for worker in workers:
+                if worker.poll() is None:
+                    os.killpg(worker.pid, signal.SIGTERM)
+                worker.wait(timeout=3)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses Linux file locks")
     def test_viewer_can_reattach(self):
         self.check_reattach("srr-01", "--srr")
