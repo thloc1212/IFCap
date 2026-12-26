@@ -11,6 +11,9 @@ from load_annotations import load_entities_text, load_stopwords
 import math
 import json
 
+PEOPLE_VOCABS = ['people', 'person', 'man', 'men', 'woman', 'women', 'adult', 'boy', 'girl',
+                 'kid', 'children', 'child', 'baby', 'guy', 'player', 'male', 'female', 'worker']
+
 class CaptionsDataset(Dataset):
 
     def __init__(
@@ -95,7 +98,7 @@ class CaptionsDataset(Dataset):
         self.tokenizer = tokenizer
         self.stopwords = load_stopwords()
 
-        self.people_vocabs = ['people', 'person', 'man', 'men', 'woman', 'women', 'adult','boy', 'girl', 'kid', 'children', 'child', 'baby', 'guy', 'player', 'male', 'female', 'worker']
+        self.people_vocabs = PEOPLE_VOCABS
         self.objects_vocabs = load_entities_text(args.name_of_objects_vocabs, args.path_of_objects_vocabs, all_entities = False)
         print('Dataset Loading: {} successful. Max sentence length: {}'.format(path_of_datasets, self.max_length_per_caption))
         

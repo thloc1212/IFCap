@@ -94,6 +94,7 @@ def main():
     parser.add_argument("dataset", choices=("flickr30k", "coco"))
     parser.add_argument("run_id")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--consensus", action="store_true", help="Train with local F_IDF attention")
     mode.add_argument("--semantic", action="store_true", help="Train shared semantic adapter")
     mode.add_argument("--binding", action="store_true", help="Train semantic binding memory")
     mode.add_argument("--srr", action="store_true", help="Selective retrieval reliance")
@@ -105,6 +106,8 @@ def main():
         parser.error("Invalid run ID")
     log = Path(os.environ["IFCAP_HOME"]) / "logs" / args.dataset / (args.run_id + ".log")
     command = ["bash", str(Path(__file__).with_name("molab.sh")), "auto", args.dataset, args.run_id]
+    if args.consensus:
+        command.append("--consensus")
     if args.semantic:
         command.append("--semantic")
     if args.binding:

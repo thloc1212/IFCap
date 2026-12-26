@@ -1,5 +1,7 @@
 # Chạy IFCap trên Molab
 
+[F-IDF và local attention](CONSENSUS.md) trên Flickr30k dùng `bash tools/molab.sh all flickr30k consensus-01 --consensus`. Một giai đoạn, batch 256, 20 epoch. Giữ query gốc và bổ sung bằng chứng từ các cụm từ trong 8 câu được chọn từ top 64.
+
 [Adapter ngữ nghĩa](SEMANTIC.md) cho Flickr30k dùng `bash tools/molab.sh all flickr30k semantic-02 --semantic`. Tự khai thác cặp bằng F_IDF trên 145.000 caption train. Một giai đoạn, batch 256, 20 epoch. Giữ nguyên Gaussian của IFCap, so sánh biểu diễn ảnh trước và sau adapter trên validation.
 
 [Bộ nhớ cặp từ](BINDING.md) trên Flickr30k dùng `RUN_ID=binding-01` và `bash tools/molab.sh all flickr30k binding-01 --binding`. Một stage, 20 epoch, batch 256, CE. Chỉ dùng feature có sẵn và kho caption train.

@@ -1,0 +1,153 @@
+"""Offline tests for training-only F_IDF memory, attention and checkpoint selection."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import assets
+import molab
+from ClipCap import MappingNetwork
+from consensus import build_index, CaptionBank, LocalMapper, pairwise_fidf, WindowAttention
+from consensus_run import hard_prompts
+from fidf import fidf, idf, tokenize
+
+
+class ConsensusTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(34)
+        captions = [f"A toy in frame {i} with pattern {i%7}" for i in range(140)]
+        captions[2] = captions[0].upper() + "."
+        captions[3] = "a toy toy"
+        captions[4] = "!"
+        rows = [(["toy"], s, torch.randn(12)) for s in captions]
+        index = build_index(rows)
+        index["sha"] = "01"*32
+        self.bank = CaptionBank(index, "cpu")
+
+    def test_consensus_and_no_target(self):
+        bank = self.bank
+        query = bank.normal[:1]
+        memory = bank.evidence(query, torch.tensor([0]))
+        ids = memory.near[0].tolist()
+        self.assertEqual(len(set(ids)), 64)
+        self.assertFalse(set(ids) & {0, 2, 4})
+        torch.testing.assert_close(memory.base[0], bank.features[ids[:5]])
+        docs = list(map(tokenize, bank.texts))
+        weights = idf(docs)
+        matrix = torch.tensor([[fidf(docs[i], docs[j], weights) for j in ids] for i in ids])
+        torch.testing.assert_close(pairwise_fidf(bank.sets[memory.near], bank.idf)[0], matrix)
+        center = matrix.sum(1).argmax()
+        local = memory.local[0].tolist()
+        self.assertEqual(local[0], ids[center])
+        self.assertEqual(len(set(local)), 8)
+        for j in local:
+            self.assertGreaterEqual(matrix[center, ids.index(j)], matrix[center].topk(8).values[-1])
+        for i, doc in enumerate(local):
+            for j, word in enumerate(docs[doc]):
+                support = sum(word in docs[r] for r in ids)/64
+                self.assertEqual(memory.stats[0, i, j, 0].item(), support)
+        self.assertEqual(hard_prompts(bank, memory.near), [["toy"]])
+        self.assertEqual(bank.retrieve(query)[0, 0], 0)
+
+    def test_window_radius_and_padding(self):
+        window = WindowAttention(16, 4)
+        x = torch.randn(2, 8, 16, requires_grad=True)
+        valid = torch.arange(8)[None] < torch.tensor([[5], [8]])
+        y = window(x, valid)
+        self.assertTrue(torch.isfinite(y).all())
+        self.assertEqual(y[~valid].abs().sum().item(), 0.)
+        y[0, 3].square().sum().backward()
+        # Positions 1 to 4 are visible; 0, padding and every other sentence are invisible.
+        self.assertTrue((x.grad[0, 1:5].norm(dim=-1) > 0).all())
+        self.assertEqual(x.grad[0, 0].norm().item(), 0.)
+        self.assertEqual(x.grad[0, 5:].norm().item(), 0.)
+        self.assertEqual(x.grad[1].norm().item(), 0.)
+
+    def test_gradients_mixed_precision_and_bypass(self):
+        bank = self.bank
+        base = MappingNetwork(2, 12, 3, 16, num_layers=1, num_heads=2)
+        layer = LocalMapper(base, bank, output=16, width=16)
+        q = bank.normal[:3].clone()
+        evidence = bank.evidence(q, torch.arange(3))
+        for amp in (False, True):
+            layer.zero_grad()
+            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                out = layer(q, evidence)
+                out.square().mean().backward()
+            for m in (layer.stats, layer.gate, layer.window.qkv, layer.cross.out_proj, base.linear):
+                self.assertGreater(m.weight.grad.norm().item(), 0)
+            torch.testing.assert_close(layer.last_mass.sum(1), torch.ones(3), atol=.01, rtol=.01)
+        layer.disabled = True
+        torch.testing.assert_close(layer(q, evidence), base(q, evidence.base))
+        torch.testing.assert_close(q, bank.normal[:3])
+
+    def test_molab_interrupted_resume_and_single_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = root / "flickr30k/consensus-01"
+            self.enterContext(patch.multiple(molab, RUNS=root, DATA=root, HOME=root, LOCAL=True))
+            self.enterContext(patch.object(assets, "LOCAL", True))
+            self.enterContext(patch.object(molab, "prepare"))
+            self.enterContext(patch.object(molab, "revision", return_value="offline"))
+            self.enterContext(patch.dict(molab.EPOCHS, flickr30k=2))
+            self.enterContext(patch.object(molab.flickr_val, "check_predictions"))
+            self.enterContext(patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", run.name, "--consensus"]))
+            (root / "inference_result").mkdir()
+            (root / "inference_result/FLICKR-indomain_generated_captions.json").write_text("[]")
+            calls = []
+
+            def simulate(script, flags, log=None):
+                self.assertEqual(script, "consensus_run.py")
+                split = flags[flags.index("--split")+1]
+                off = "--no_evidence" in flags
+                calls.append((split, off))
+                if split == "train":
+                    self.assertEqual(flags[flags.index("--bs")+1], "256")
+                    if "--smoke" in flags:
+                        return
+                    e = 1 + int("--resume_state" in flags)
+                    if e == 2:
+                        self.assertEqual(flags[flags.index("--resume_state")+1], str(run / "epoch-001.pt"))
+                    pt = run / f"epoch-{e:03d}.pt"
+                    torch.save({"model": {"epoch": torch.tensor(e)}}, pt)
+                    pt.with_suffix(".json").write_text("{}")
+                    molab.sync_epoch(pt)
+                    if e == 1:
+                        raise RuntimeError("interrupted")
+                    return
+                if split == "test" or off:
+                    chosen = Path(flags[flags.index("--checkpoint")+1])
+                    self.assertEqual(chosen, run / "best.pt")
+                    self.assertEqual(torch.load(chosen, weights_only=True)["epoch"].item(), 1)
+                out = Path(flags[flags.index("--out_dir")+1])
+                molab.write_json(out / "flickr30k_generated_captions.json",
+                                 [dict(prediction="a toy", consensus="a retrieved toy", gate=.1,
+                                       local_attention=[.2])])
+
+            def score(cmd, **kwargs):
+                target = Path(cmd[-1])
+                value = 62 if target.parent.name == "epoch-001" else 51
+                if target.name == "consensus-metrics-fast.json":
+                    self.assertEqual(json.loads(Path(cmd[-2]).read_bytes())[0]["prediction"], "a retrieved toy")
+                    value = 55
+                molab.write_json(target, {"scores_x100": {"CIDEr": value}})
+
+            self.enterContext(patch.object(molab, "execute", side_effect=simulate))
+            self.enterContext(patch.object(molab.subprocess, "run", side_effect=score))
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                molab.main()
+            molab.main()
+            molab.main()
+            self.assertEqual(calls[-2:], [("val", True), ("test", False)])
+            self.assertEqual(calls.count(("test", False)), 1)
+            result = json.loads((run / "comparison.json").read_bytes())
+            self.assertEqual(result["best_epoch"], 1)
+            self.assertEqual(result["validation_local_attention"]["delta_cider"], 11)
+            self.assertEqual(result["validation_local_attention"]["delta_vs_retrieval_cider"], 7)
+            self.assertEqual(sorted(p.name for p in run.glob("*.pt")), ["best.pt", "epoch-002.pt"])
+            self.assertTrue((run / "COMPLETE.json").is_file())

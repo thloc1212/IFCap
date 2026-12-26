@@ -40,7 +40,12 @@ def is_binding(run):
     return path.is_file() and "binding" in json.loads(path.read_bytes())
 
 
-def binding_flags(split="train", checkpoint=None, out=None):
+def is_consensus(run):
+    path = run / "config.json"
+    return path.is_file() and "consensus" in json.loads(path.read_bytes())
+
+
+def memory_flags(split="train", checkpoint=None, out=None):
     flags = ["--device", DEVICE, "--language_model", str(MODELS / "gpt2"), "--split", split]
     if split == "train":
         return flags + ["--bs", str(BATCH_SIZE["flickr30k"]), "--epochs", str(EPOCHS["flickr30k"]),
@@ -272,7 +277,8 @@ def ensure_fidf(run, names, output):
     push(run, "fidf.json")
 
 
-def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, semantic=False):
+def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, semantic=False,
+          consensus=False):
     automatic = resume is None
     names = listing(run)
     print("Results:", run if LOCAL else remote_dir(run), flush=True)
@@ -286,15 +292,26 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
         if names and not resume:
             raise SystemExit("Incomplete run metadata. Check the run directory before reusing this ID.")
         print("Resuming" if resume else "New run", run.name, flush=True)
-        if binding:
+        if binding or consensus:
             prepare()  # Lookup is online, no legacy top-7 JSON needed.
         else:
             setup_data(ds)
     epochs = JOINT_EPOCHS if joint else EPOCHS[ds]
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "retention": RETENTION}
     extra = ["--out_dir", str(run)]
-    if binding:
-        flags = binding_flags()
+    if consensus:
+        flags = memory_flags() + ["--warmup_steps", str(WARMUP[ds])]
+        script = "consensus_run.py"
+        schedule = f"warmup={WARMUP[ds]} steps, linear"
+        config["consensus"] = dict(stages=1, seed=30, gpt="pretrained", mapping="random",
+                                   variance=.016, base_k=5, hard_k=7, hard_threshold=3,
+                                   train_mask=.4, neighbors=64, local_captions=8,
+                                   window_radius=2, width=128, heads=4, branch_lr=1e-4,
+                                   selection="F_IDF medoid", readout="train text ridge",
+                                   loss="CE", optimizer="AdamW", scheduler="linear")
+        print("Single-stage F_IDF local attention, original query, online train-only retrieval.", flush=True)
+    elif binding:
+        flags = memory_flags()
         schedule = "5% warmup + cosine"
         config["binding"] = {"stages": 1, "gpt": "pretrained", "mapping": "random", "loss": "CE",
                              "seed": 30, "scales": [7, 64, 256, 1024], "slots": 16, "min_df": 5,
@@ -339,7 +356,7 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
                                   "optimizer": "AdamW", "scheduler": "linear", "seed": 30}
             print("Single-stage semantic adapter. IFCap retrieval, unchanged Gaussian noise.", flush=True)
     config["flags"] = flags
-    if binding:
+    if binding or consensus:
         config.update(selection="max validation CIDEr x100", retrieval="online train-only")
     elif ds == "flickr30k":
         if not all((DATA / "annotations" / folder / flickr_val.NAME).is_file()
@@ -472,13 +489,14 @@ def validate_flickr(run, checkpoint):
     out = run / "validation" / checkpoint.stem
     out.mkdir(parents=True, exist_ok=True)
     binding = is_binding(run)
-    flags = binding_flags("val", checkpoint, out) if binding else validation_flags(
+    consensus = is_consensus(run)
+    flags = memory_flags("val", checkpoint, out) if binding or consensus else validation_flags(
         "flickr30k", checkpoint, out, validation=True, cpul=is_cpul(run), joint=is_joint(run))
     semantic = is_semantic(run)
     if semantic:
         flags.append("--semantic")
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
-    execute("binding_run.py" if binding else "validation.py", flags)
+    execute("consensus_run.py" if consensus else "binding_run.py" if binding else "validation.py", flags)
     pred = out / "flickr30k_generated_captions.json"
     flickr_val.check_predictions(pred, "val")
     metrics = out / "metrics-fast.json"
@@ -489,7 +507,13 @@ def validate_flickr(run, checkpoint):
     if semantic:
         history[-1]["representation"] = json.loads((out / "representation.json").read_bytes())
         push(out, "representation.json")
-    if semantic or binding or is_srr(run):
+    if consensus:
+        rows = json.loads(pred.read_bytes())
+        stats = {"mean_gate": sum(row["gate"] for row in rows)/len(rows),
+                 "consensus_mass": sum(row["local_attention"][0] for row in rows)/len(rows)}
+        history[-1]["local_attention"] = stats
+        print("Validation local attention:", stats, flush=True)
+    if semantic or binding or consensus or is_srr(run):
         stats = repetition_stats(json.loads(pred.read_bytes()))
         history[-1]["repetition"] = stats
         print(f"Validation repetition: repeat5={stats['repeat5']}/{stats['images']} "
@@ -520,7 +544,7 @@ def binding_swap(run, best):
     """Post-selection sensitivity diagnostic. Never used for training or selection."""
     out = run / "validation-swap"
     out.mkdir(exist_ok=True)
-    flags = binding_flags("val", best_weights(run, best), out) + ["--swap"]
+    flags = memory_flags("val", best_weights(run, best), out) + ["--swap"]
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
     execute("binding_run.py", flags)
     pred = out / "flickr30k_generated_captions.json"
@@ -542,6 +566,39 @@ def binding_swap(run, best):
     return result
 
 
+def consensus_control(run, best):
+    """One extra validation pass at the winning epoch, holding all trained weights fixed."""
+    out = run / "validation-no-evidence"
+    out.mkdir(parents=True, exist_ok=True)
+    flags = memory_flags("val", best_weights(run, best), out) + ["--no_evidence"]
+    write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
+    execute("consensus_run.py", flags)
+    pred = out / "flickr30k_generated_captions.json"
+    flickr_val.check_predictions(pred, "val")
+    metrics = out / "metrics-fast.json"
+    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics)],
+                   cwd=DATA, check=True)
+    scores = json.loads(metrics.read_bytes())["scores_x100"]
+    push(out, "eval-config.json", pred.name, metrics.name)
+    # Score the retrieved sentence itself using the exact same bank and ranking as this run.
+    source = run / "validation" / f"epoch-{best['epoch']:03d}"
+    rows = json.loads(fetch(source, pred.name).read_bytes())
+    direct = out / "consensus-only.json"
+    write_json(direct, [dict(row, prediction=row["consensus"]) for row in rows])
+    flickr_val.check_predictions(direct, "val")
+    control = out / "consensus-metrics-fast.json"
+    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(direct), str(control)],
+                   cwd=DATA, check=True)
+    retrieval = json.loads(control.read_bytes())["scores_x100"]
+    push(out, control.name)
+    result = {"epoch": best["epoch"], "with_local": best["scores_x100"], "without_local": scores,
+              "delta_cider": round(best["val_cider"] - scores["CIDEr"], 4),
+              "retrieval_only": retrieval,
+              "delta_vs_retrieval_cider": round(best["val_cider"] - retrieval["CIDEr"], 4)}
+    print("Best validation checkpoint, local attention on/off:", result, flush=True)
+    return result
+
+
 def compare_flickr(run):
     """Freeze the validation choice before scoring any test predictions."""
     best = json.loads((run / "best.json").read_bytes())
@@ -557,7 +614,10 @@ def compare_flickr(run):
               "author_test_x100": reference, "test": {}}
     binding = is_binding(run)
     semantic = is_semantic(run)
-    adapted = is_cpul(run) or joint or is_srr(run) or binding or semantic
+    consensus = is_consensus(run)
+    adapted = is_cpul(run) or joint or is_srr(run) or binding or semantic or consensus
+    if consensus:
+        report["validation_local_attention"] = consensus_control(run, best)
     epochs = [best["epoch"]] if adapted else [best["epoch"], expected]
     for epoch in dict.fromkeys(epochs):
         args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
@@ -565,7 +625,7 @@ def compare_flickr(run):
         actual = evaluate(args, run)
         delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
         report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
-        if binding or is_srr(run) or semantic:
+        if binding or is_srr(run) or semantic or consensus:
             scores = REPRO_02_TEST
         elif adapted:
             base = RUNS / "flickr30k" / CPUL_BASE["run"]
@@ -634,14 +694,15 @@ def evaluate(args, run):
             row = next(r for r in read_best(run)["history"] if r["epoch"] == epoch)
             threshold = row["selection"]["threshold"]
         binding = bool(args.run_id and is_binding(run))
-        flags = binding_flags("test", checkpoint, out) if binding else validation_flags(
+        consensus = bool(args.run_id and is_consensus(run))
+        flags = memory_flags("test", checkpoint, out) if binding or consensus else validation_flags(
             ds, checkpoint, out, cpul=cpul, threshold=threshold, joint=bool(args.run_id and is_joint(run)))
         if args.run_id and is_semantic(run):
             flags.append("--semantic")
         if args.debug:
             flags.append("--debug")
         write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
-        execute("binding_run.py" if binding else "validation.py", flags)
+        execute("consensus_run.py" if consensus else "binding_run.py" if binding else "validation.py", flags)
         pred = out / (("overall" if ds == "nocaps" else ds) + "_generated_captions.json")
         if args.debug:
             print("One-image prediction:", pred)
@@ -673,6 +734,7 @@ def main():
     parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
     parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--consensus", action="store_true", help="F_IDF local attention")
     mode.add_argument("--semantic", action="store_true", help="One-stage shared representation adapter")
     mode.add_argument("--binding", action="store_true", help="Single-stage semantic binding memory")
     mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
@@ -682,6 +744,11 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
     args = parser.parse_args()
     cmd, ds = args.command, args.dataset
+    if args.consensus and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
+                           or not (args.run_id or "").startswith("consensus-")):
+        parser.error("Use --consensus with a dedicated Flickr30k consensus-* run ID")
+    if cmd in ("auto", "run", "resume") and (args.run_id or "").startswith("consensus-") and not args.consensus:
+        parser.error("A consensus-* run requires --consensus")
     if args.semantic and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                           or not (args.run_id or "").startswith("semantic-")):
         parser.error("Use --semantic with a dedicated Flickr30k semantic-* run ID")
@@ -713,7 +780,7 @@ def main():
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
     if cmd == "auto":
         train(ds, run, resume=None, cpul=args.cpul, joint=args.joint, srr=args.srr,
-              binding=args.binding, semantic=args.semantic)
+              binding=args.binding, semantic=args.semantic, consensus=args.consensus)
     elif cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
@@ -731,7 +798,7 @@ def main():
         evaluate(args, run)
     else:
         train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint, srr=args.srr,
-              binding=args.binding, semantic=args.semantic)
+              binding=args.binding, semantic=args.semantic, consensus=args.consensus)
 
 
 if __name__ == "__main__":
