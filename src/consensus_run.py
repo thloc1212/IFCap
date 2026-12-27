@@ -9,7 +9,7 @@ import random
 
 import numpy as np
 import torch
-from transformers import AutoTokenizer, get_linear_schedule_with_warmup
+from transformers import AutoTokenizer, get_cosine_schedule_with_warmup, get_linear_schedule_with_warmup
 
 from CaptionsDataset import PEOPLE_VOCABS
 from ClipCap import ClipCaptionModel
@@ -57,6 +57,29 @@ def swap_base(bank, memory, release, keys):
     return memory._replace(base=bank.features[ix].float()), list(prompts)
 
 
+def resume_cosine(args, model, opt, scaler, batches):
+    """Restart the LR once at the parent boundary, preserving AdamW moments and RNG."""
+    boundary = args.cosine_from_epoch
+    if not args.repair or not args.resume_state or not 0 < boundary < args.epochs or args.warmup_steps:
+        raise ValueError("Expected a repair checkpoint and a positive cosine interval without warmup")
+    steps = (args.epochs - boundary) * batches
+    schedule = get_cosine_schedule_with_warmup(opt, 0, steps)
+    start = restore_epoch(args.resume_state, model, opt, schedule, scaler)
+    rates = [args.lr, args.lr, args.branch_lr]
+    if not boundary <= start < args.epochs:
+        raise ValueError("Checkpoint outside the continuation interval")
+    if start == boundary:
+        # The original linear schedule finished at lr=0. LambdaLR also reads initial_lr.
+        for group, rate in zip(opt.param_groups, rates, strict=True):
+            group["lr"] = group["initial_lr"] = rate
+        schedule = get_cosine_schedule_with_warmup(opt, 0, steps)
+    elif schedule.last_epoch != (start - boundary) * batches or schedule.base_lrs != rates:
+        raise ValueError("Unexpected cosine schedule progress in the continuation checkpoint")
+    print(f"Restored epoch {start}, cosine step {schedule.last_epoch}/{steps}, "
+          f"learning rates {schedule.get_last_lr()}", flush=True)
+    return start, schedule
+
+
 def train(args, bank, model, tok):
     device = bank.normal.device
     gpu = device.type == "cuda"
@@ -74,13 +97,18 @@ def train(args, bank, model, tok):
     mapper = model.mapping_network
     branch = [p for n,p in mapper.named_parameters() if not n.startswith("base.")]
     opt = torch.optim.AdamW([{"params": model.gpt.parameters()}, {"params": mapper.base.parameters()},
-                             {"params": branch, "lr": 1e-4}],
+                             {"params": branch, "lr": args.branch_lr}],
                             lr=args.lr, weight_decay=0., eps=1e-6, fused=gpu)
-    schedule = get_linear_schedule_with_warmup(opt, 0 if args.smoke else args.warmup_steps,
-                                              args.epochs * batches)
-    state = model, opt, schedule, torch.amp.GradScaler("cuda", enabled=False)
     expected = mapper.signature.clone()
-    start = restore_epoch(args.resume_state, *state) if args.resume_state else 0
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+    if args.cosine_from_epoch is not None:
+        # Smoke uses one mini-batch but must restore the full run's schedule.
+        start, schedule = resume_cosine(args, model, opt, scaler, len(bank.texts) // args.bs)
+    else:
+        schedule = get_linear_schedule_with_warmup(opt, 0 if args.smoke else args.warmup_steps,
+                                                   args.epochs * batches)
+        start = restore_epoch(args.resume_state, model, opt, schedule, scaler) if args.resume_state else 0
+    state = model, opt, schedule, scaler
     if not torch.equal(mapper.signature, expected):
         raise ValueError("Train corpus changed on resume")
     name = "Repair" if args.repair else "Consensus"
@@ -200,6 +228,8 @@ def main():
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--warmup_steps", type=int, default=1041)
     parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--branch_lr", type=float, default=1e-4)
+    parser.add_argument("--cosine_from_epoch", type=int, help="Last completed epoch before cosine decay")
     parser.add_argument("--split", choices=("train", "val", "test"), default="train")
     parser.add_argument("--checkpoint")
     parser.add_argument("--resume_state")

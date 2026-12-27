@@ -61,7 +61,7 @@ def report(out, scores, label):
             csv_out.writerow([name, item["group"], *numbers, *diffs, item.get("notes", ""),
                               item.get("source", item.get("sha256", ""))])
             print(f"{name:26} {item['group']:17}" + "".join(f"{v:>9}" for v in numbers))
-            if name in ("repro-02", "IFCap-author", "IFCap paper", "eval-consensus-01"):
+            if name in ("repro-02", "IFCap-author", "IFCap paper", "eval-consensus-01", "repair-02"):
                 print(f"{'  delta':43}" + "".join(f"{v:>9}" for v in diffs))
         row("Current", dict(group="test", scores_x100=scores, notes=label))
         for name, item in data["methods"].items():

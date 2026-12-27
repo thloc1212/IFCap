@@ -45,6 +45,22 @@
         "SPICE": 16.9941
       }
     },
+    "repair-02": {
+      "group": "local",
+      "label": "Repair at epoch 20",
+      "notes": "Validation winner after 20 epochs, batch 384, released base retrieval.",
+      "sha256": "1fa79731c3aa50a93af405aabdf791aebdd0ec6e98dce511e57822dbf74bde7d",
+      "scores_x100": {
+        "BLEU-1": 67.775,
+        "BLEU-2": 49.7067,
+        "BLEU-3": 35.1409,
+        "BLEU-4": 24.3977,
+        "METEOR": 22.7816,
+        "ROUGE-L": 48.898,
+        "CIDEr": 64.8947,
+        "SPICE": 16.679
+      }
+    },
     "eval-consensus-01": {
       "group": "local",
       "label": "Previous module",

@@ -16,6 +16,13 @@ import flickr_val
 EPOCHS = {"coco": 5, "flickr30k": 20}
 BATCH_SIZE = {"coco": 80, "flickr30k": 256}
 REPAIR_BATCH_SIZE = 384
+REPAIR_EXTENSION = "repair-02-ext10"
+REPAIR_PARENT = {
+    "run": "repair-02", "epoch": 20, "extra_epochs": 10,
+    "commit": "33334d2208bdfce1e9856d5b964dd2ae442194e3",
+    "sha256": "d3033198ff9f2961b28f56e0129b3436d0fbd61c73e813fa586651d869e6a7ea",
+    "history_sha256": "549cb04e2a8e45ceeed65f59299d54472632b1e394764bd2dc3afcf31badbcc7",
+}
 
 
 def flickr_warmup(batch_size):
@@ -57,11 +64,12 @@ def is_repair(run):
     return path.is_file() and "repair" in json.loads(path.read_bytes())
 
 
-def memory_flags(split="train", checkpoint=None, out=None, *, train_batch=BATCH_SIZE["flickr30k"]):
+def memory_flags(split="train", checkpoint=None, out=None, *, train_batch=BATCH_SIZE["flickr30k"],
+                 epochs=None, lr="2e-5"):
     flags = ["--device", DEVICE, "--language_model", str(MODELS / "gpt2"), "--split", split]
     if split == "train":
-        return flags + ["--bs", str(train_batch), "--epochs", str(EPOCHS["flickr30k"]),
-                        "--lr", "2e-5"]
+        return flags + ["--bs", str(train_batch), "--epochs", str(epochs or EPOCHS["flickr30k"]),
+                        "--lr", lr]
     return flags + ["--checkpoint", str(checkpoint), "--out_dir", str(out), "--bs", "64"]
 
 
@@ -174,6 +182,40 @@ def best_weights(run, best):
     # Older best.json files named the original full checkpoint even though
     # the inference export was already published separately as best.pt.
     return fetch(run, "best.pt", best.get("sha256"))
+
+
+def export_best(run, checkpoint):
+    """Export only inference weights, independently of rotating optimizer states."""
+    import torch
+    state = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
+    tmp = run / "best.pt.part"
+    torch.save(state["model"], tmp)
+    os.replace(tmp, run / "best.pt")
+    push(run, "best.pt")
+    return digest(run / "best.pt")
+
+
+def seed_repair_extension(run):
+    """Read the pinned parent state. Write the inherited selection only to the child."""
+    if run != RUNS / "flickr30k" / REPAIR_EXTENSION:
+        raise SystemExit("Unexpected repair continuation destination")
+    source = run.with_name(REPAIR_PARENT["run"])
+    epoch = REPAIR_PARENT["epoch"]
+    stem = f"epoch-{epoch:03d}"
+    print(f"Verifying {source.name}/{stem}.pt and validation history", flush=True)
+    if fetch(source, stem + ".ok").read_text().strip() != REPAIR_PARENT["sha256"]:
+        raise SystemExit("Unexpected repair-02 checkpoint marker")
+    index = fetch(source, "best.json", REPAIR_PARENT["history_sha256"])
+    history = json.loads(index.read_bytes())["history"]
+    best = select_best(history)
+    if [r["epoch"] for r in history] != list(range(1, epoch + 1)) or best["epoch"] != epoch:
+        raise SystemExit("Parent validation winner must match the continuation checkpoint")
+    checkpoint = fetch(source, stem + ".pt", REPAIR_PARENT["sha256"])
+    best["sha256"] = export_best(run, checkpoint)
+    write_json(run / "best.json", best)
+    push(run, "best.json")
+    print(f"Inherited best epoch {epoch}, validation CIDEr {best['val_cider']:.4f}", flush=True)
+    return checkpoint
 
 
 def prune_checkpoints(run, latest):
@@ -311,8 +353,12 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
     epochs = JOINT_EPOCHS if joint else EPOCHS[ds]
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "retention": RETENTION}
     extra = ["--out_dir", str(run)]
+    extension = repair and run.name == REPAIR_EXTENSION
     if repair:
-        flags = memory_flags(train_batch=REPAIR_BATCH_SIZE) + ["--repair", "--warmup_steps", str(REPAIR_WARMUP)]
+        if extension:
+            epochs = REPAIR_PARENT["epoch"] + REPAIR_PARENT["extra_epochs"]
+        flags = memory_flags(train_batch=REPAIR_BATCH_SIZE, epochs=epochs, lr="5e-6" if extension else "2e-5")
+        flags += ["--repair", "--warmup_steps", "0" if extension else str(REPAIR_WARMUP)]
         script = "consensus_run.py"
         schedule = f"warmup={REPAIR_WARMUP} steps, linear"
         config["repair"] = dict(stages=1, seed=30, gpt="pretrained", mapping="random",
@@ -322,8 +368,16 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
                                 branch_lr=1e-4, recovery_weight=.10, verification_weight=.05,
                                 max_gain=.5, optimizer="AdamW", scheduler="linear",
                                 loss="CE + clean centered CLIP cosine loss + IDF word BCE")
-        print("Single-stage repair: train from GPT-2, online validation, released base on test.",
-              flush=True)
+        if extension:
+            flags += ["--cosine_from_epoch", str(REPAIR_PARENT["epoch"]), "--branch_lr", "2.5e-5"]
+            config["continuation"] = REPAIR_PARENT
+            config["repair"].update(gpt="restored", mapping="restored", branch_lr=2.5e-5,
+                                    scheduler="cosine", optimizer_state="restored")
+            schedule = "cosine decay over 10 extra epochs, no warmup"
+            print(f"Continuing repair-02 through epoch {epochs} in {run.name}", flush=True)
+        else:
+            print("Single-stage repair: train from GPT-2, online validation, released base on test.",
+                  flush=True)
     elif consensus:
         flags = memory_flags() + ["--warmup_steps", str(WARMUP[ds])]
         script = "consensus_run.py"
@@ -420,6 +474,8 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
         (run / "versions.txt").write_text("\n".join(versions) + "\n", encoding="utf-8")
         write_json(run / "config.json", config)
         push(run, "config.json", "versions.txt")
+    if extension and not verified_epochs(names):
+        extra += ["--resume_state", str(seed_repair_extension(run))]
     log = run / "train.log"
     print("Training log:", log, flush=True)
     last = f"epoch-{epochs:03d}"
@@ -429,7 +485,8 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
         with log.open("a", encoding="utf-8") as output:
             if semantic:
                 ensure_fidf(run, names, output)
-            execute(script, [*flags, "--out_dir", str(run), "--smoke"], output)
+            smoke_args = extra if extension else ["--out_dir", str(run)]
+            execute(script, [*flags, *smoke_args, "--smoke"], output)
             print("Smoke batch passed. Starting training.", flush=True)
             execute(script, flags + extra, output)
     if last not in verified_epochs(listing(run)):
@@ -561,14 +618,7 @@ def validate_flickr(run, checkpoint):
     best = select_best(history)
     push(out, "eval-config.json", pred.name, metrics.name)
     if best["epoch"] == epoch:
-        # Export model-only weights independently of the rotating resume state.
-        import torch
-        state = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
-        tmp = run / "best.pt.part"
-        torch.save(state["model"], tmp)
-        os.replace(tmp, run / "best.pt")
-        push(run, "best.pt")
-        best["sha256"] = digest(run / "best.pt")
+        best["sha256"] = export_best(run, checkpoint)
     else:
         best["sha256"] = previous["sha256"]
     write_json(index, best)
@@ -648,6 +698,8 @@ def compare_flickr(run):
     best = json.loads((run / "best.json").read_bytes())
     joint = is_joint(run)
     expected = JOINT_EPOCHS if joint else EPOCHS["flickr30k"]
+    if run.name == REPAIR_EXTENSION:
+        expected = REPAIR_PARENT["epoch"] + REPAIR_PARENT["extra_epochs"]
     if is_srr(run):
         expected = SRR_EPOCHS
     if len(best["history"]) != expected:
@@ -667,6 +719,9 @@ def compare_flickr(run):
     adapted = is_cpul(run) or joint or is_srr(run) or binding or semantic or consensus or repair
     if repair:
         report["validation_repair"] = consensus_control(run, best)
+        if run.name == REPAIR_EXTENSION:
+            parent_score = best["history"][REPAIR_PARENT["epoch"] - 1]["val_cider"]
+            report["validation_gain_vs_repair_02"] = round(best["val_cider"] - parent_score, 4)
     if consensus:
         report["validation_local_attention"] = consensus_control(run, best)
     epochs = [best["epoch"]] if adapted else [best["epoch"], expected]
@@ -680,6 +735,8 @@ def compare_flickr(run):
                  "delta_vs_repro_02": comparison["repro-02"]["delta_x100"],
                  "delta_vs_paper": comparison["IFCap paper"]["delta_x100"],
                  "delta_vs_consensus": comparison["eval-consensus-01"]["delta_x100"]}
+        if run.name == REPAIR_EXTENSION:
+            entry["delta_vs_repair_02"] = comparison["repair-02"]["delta_x100"]
         report["test"][str(epoch)] = entry
         if epoch == best["epoch"]:
             report["delta_vs_repro_02"] = entry["delta_vs_repro_02"]
@@ -863,6 +920,7 @@ def main():
     mode.add_argument("--released-test", action="store_true", help="Evaluate consensus-01 with released prompts")
     mode.add_argument("--consensus", action="store_true", help="F_IDF local attention")
     mode.add_argument("--repair", action="store_true", help="Single-stage query reconstruction")
+    mode.add_argument("--extend-repair", action="store_true", help="Continue repair-02 for 10 more epochs")
     mode.add_argument("--semantic", action="store_true", help="One-stage shared representation adapter")
     mode.add_argument("--binding", action="store_true", help="Single-stage semantic binding memory")
     mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
@@ -879,6 +937,12 @@ def main():
         return released_test(RUNS / ds / RELEASED_TEST)
     if args.run_id == RELEASED_TEST and cmd not in ("status", "logs"):
         parser.error("This evaluation ID requires --released-test")
+    if args.extend_repair:
+        if cmd not in ("auto", "run", "resume") or (ds, args.run_id) != ("flickr30k", REPAIR_EXTENSION):
+            parser.error(f"Use all flickr30k {REPAIR_EXTENSION} --extend-repair")
+        args.repair = True
+    elif args.run_id == REPAIR_EXTENSION and cmd in ("auto", "run", "resume"):
+        parser.error(f"{REPAIR_EXTENSION} requires --extend-repair")
     if args.repair and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                         or not (args.run_id or "").startswith("repair-")):
         parser.error("Use --repair with a dedicated Flickr30k repair-* run ID")

@@ -38,3 +38,17 @@ Từ checkout đã ghim đúng commit, sau khi tải env lên Molab, chạy `bas
 - Trong log, `recover` và `verify` là hai loss phụ. `gate` là hệ số cập nhật trung bình. `mean_query_cosine` theo dõi mức thay đổi hướng query trên validation.
 - Drive lưu kết quả tại `KLTNRUNS/ifcap/runs/flickr30k/repair-02/`, gồm `best.json`, `best.pt`, trạng thái resume gần nhất, `comparison.json` và kết quả test trong `eval/epoch-NNN/flickr30k/`.
 - Xem [bảng đối chiếu](benchmarks/README.md) và các tệp `metrics.json`, `benchmark.csv`, `benchmark.json` trong thư mục test.
+
+## Train tiếp từ epoch 20 đến 30
+
+Với GPU và tệp `/marimo/KLTN_DRIVE_PRIVATE.env` đã sẵn sàng, chạy lệnh sau trong thư mục mã nguồn có hỗ trợ `--extend-repair`.
+
+```bash
+bash tools/molab.sh all flickr30k repair-02-ext10 --extend-repair
+```
+
+Launcher đọc `epoch-020.pt` và lịch sử validation từ `repair-02`, kiểm tra SHA-256 rồi khôi phục trọng số, trạng thái AdamW và bộ sinh số ngẫu nhiên. Mọi kết quả mới được ghi vào `KLTNRUNS/ifcap/runs/flickr30k/repair-02-ext10/`. Giữ nguyên kiến trúc, loss, retrieval và batch 384.
+
+Lịch học cũ đã giảm về 0. Epoch 21 bắt đầu với LR 5e-6 cho GPT-2 và mapping, 2.5e-5 cho nhánh repair. LR giảm theo cosine trong 3.770 bước, không warmup. Khi chạy lại cùng lệnh và commit, launcher nối log nếu job còn chạy hoặc tiếp tục từ epoch đã lưu gần nhất với đúng tiến độ cosine.
+
+Mốc ban đầu là CIDEr validation 56,6500 ở epoch 20. Nếu không epoch nào trong 21–30 vượt mốc này thì epoch 20 vẫn là best. Sau epoch 30, launcher chấm 8 metric test của best. Trong `comparison.json`, xem `validation_gain_vs_repair_02` và `test → <best_epoch> → delta_vs_repair_02` để so sánh với lần chạy đầu.

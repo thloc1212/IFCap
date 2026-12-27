@@ -8,10 +8,12 @@ Cập nhật ngày 27/12/2026. Điểm ×100 trên 1.000 ảnh test theo cách c
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | repro-02 | local | 66.9430 | 48.5025 | 33.8823 | 23.0624 | 22.9092 | 48.5905 | 63.0000 | 16.9851 |
 | IFCap-author | local | 67.0153 | 48.4625 | 33.9185 | 23.2685 | 22.9099 | 48.7977 | 64.5238 | 16.9941 |
+| repair-02 | local | 67.7750 | 49.7067 | 35.1409 | 24.3977 | 22.7816 | 48.8980 | 64.8947 | 16.6790 |
 | eval-consensus-01 | local | 68.1614 | 49.7059 | 34.9212 | 24.0471 | 22.8178 | 49.0757 | 65.1037 | 16.7819 |
 
 - `repro-02` là IFCap huấn luyện lại, epoch 17. Dùng làm đối chứng nếu giữ cùng cấu hình huấn luyện và retrieval.
 - `IFCap-author` là caption do tác giả công bố, chấm lại bằng cùng bộ đánh giá của IFCap.
+- `repair-02` là mốc trước khi train thêm 10 epoch. Epoch 20 có CIDEr validation cao nhất trong lần chạy đầu, với batch 384.
 - `eval-consensus-01` là kết quả của module đã thử, epoch 19. Phần truy hồi cơ sở dùng tệp do tác giả phát hành. Nhánh local dùng B/32.
 
 ## Huấn luyện chỉ với caption, encoder chính ViT-B/32

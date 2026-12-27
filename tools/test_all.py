@@ -317,6 +317,7 @@ class AllTests(unittest.TestCase):
         self.check_reattach("eval-consensus-01", "--released-test")
         self.check_reattach("consensus-01", "--consensus")
         self.check_reattach("repair-02", "--repair")
+        self.check_reattach("repair-02-ext10", "--extend-repair")
         self.check_reattach("semantic-02", "--semantic")
         self.check_reattach("binding-01", "--binding")
         self.check_reattach("srr-01", "--srr")

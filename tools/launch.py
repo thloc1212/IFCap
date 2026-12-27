@@ -97,6 +97,7 @@ def main():
     mode.add_argument("--released-test", action="store_true", help="Evaluate consensus-01 with IFCap retrieval")
     mode.add_argument("--consensus", action="store_true", help="Train with local F_IDF attention")
     mode.add_argument("--repair", action="store_true", help="Recover query from masked retrieval evidence")
+    mode.add_argument("--extend-repair", action="store_true", help="Continue repair-02 through epoch 30")
     mode.add_argument("--semantic", action="store_true", help="Train shared semantic adapter")
     mode.add_argument("--binding", action="store_true", help="Train semantic binding memory")
     mode.add_argument("--srr", action="store_true", help="Selective retrieval reliance")
@@ -114,6 +115,8 @@ def main():
         command.append("--consensus")
     if args.repair:
         command.append("--repair")
+    if args.extend_repair:
+        command.append("--extend-repair")
     if args.semantic:
         command.append("--semantic")
     if args.binding:
