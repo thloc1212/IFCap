@@ -49,6 +49,15 @@ Launcher tạo môi trường `.venv-molab`, dùng lại PyTorch và torchvision
 
 Dữ liệu dùng chung ở `kltnbackup:KLTNRUNS/ifcap/data/images/v1.0/`. Launcher ưu tiên file local khớp SHA-256, rồi đến Drive. File thiếu trên Drive được bổ sung từ nguồn gốc và kiểm tra bằng `rclone check`. Lỗi kết nối, xác thực hoặc sai checksum sẽ dừng lệnh.
 
+## Đồng bộ Drive trong lúc train
+
+Các run mới trên Molab dùng `epoch_sync=background-v1` tự động. Giữ nguyên SHA cho run đã bắt đầu. Cả train và đồng bộ dùng chung log của launcher.
+
+1. Cuối mỗi epoch, train ghi checkpoint đầy đủ vào ổ tạm. Một tiến trình riêng bắt đầu tính checksum và tải lên Drive. Với Flickr30k, GPU đồng thời sinh caption validation.
+2. Sau khi kiểm tra đủ ID và caption tham chiếu, tiến trình báo GPU đã rảnh. Train tiếp tục epoch sau trong khi CPU chấm điểm và Drive đồng bộ. COCO bỏ qua validation. Dòng `[Val]` cho biết điểm đã tính tại máy. Dòng `[Drive] epoch-NNN backup complete` xác nhận sao lưu và dọn bản cũ đã xong.
+3. Mỗi run chỉ có một tiến trình sao lưu tại một thời điểm. Nếu mạng chậm đến lần lưu tiếp theo, dòng `Waiting for` báo đang chờ giải phóng chỗ. Cuối vòng train, launcher đợi tiến trình cuối thành công trước khi đánh giá test. Lỗi sao lưu được báo ngay trong log và làm dừng lệnh muộn nhất tại lần bàn giao checkpoint kế tiếp.
+4. Drive chỉ nhận marker `.ok` sau khi xác minh checkpoint. Nếu mất phiên, resume từ checkpoint đã xác minh mới nhất. Nếu validation chưa lưu xong, launcher chạy lại validation của checkpoint đó. Phần train vượt trước Drive có thể cần chạy lại. Chờ dòng `Completed` trước khi tắt phiên nếu cần đủ kết quả cuối.
+
 ## Flickr30k · 20 epoch và chọn best theo CIDEr
 
 Khối trên đã chạy toàn bộ thí nghiệm. Bảng dưới đây dành cho thao tác riêng trong thư mục mã nguồn khi cần.

@@ -1,13 +1,17 @@
 """IFCap on a disposable GPU instance. Run via tools/molab.sh."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from importlib import metadata
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 
 from assets import DATA, HOME, LOCAL, MODELS, REMOTE, ROOT, digest, prepare, publish, rc
 import benchmarks
@@ -275,19 +279,53 @@ def prune_checkpoints(run, latest):
         print("Retired full checkpoint:", path.name, flush=True)
 
 
-def sync_epoch(path):
+def upload_checkpoint(path, *, background):
     run = path.parent
-    if run.parent.parent != RUNS or not re.fullmatch(r"epoch-\d{3}\.pt", path.name):
-        raise SystemExit("Invalid checkpoint path")
     marker = path.with_suffix(".ok")
     checksum = digest(path)
-    push(run, path.name, path.with_suffix(".json").name, "train.log", "config.json", "versions.txt")
+    # The trainer may already be appending the next epoch while rclone checks.
+    names = [path.name, path.with_suffix(".json").name, "config.json", "versions.txt"]
+    if not background:
+        names.append("train.log")
+    push(run, *names)
     marker.write_text(checksum + "\n", encoding="ascii")
     push(run, marker.name)
     print("Checkpoint verified:", path.name, flush=True)
-    if run.parent.name == "flickr30k":
-        validate_flickr(run, path)
+    if background:
+        with tempfile.TemporaryDirectory(dir=run, prefix=".log-") as tmp:
+            shutil.copyfile(run / "train.log", Path(tmp) / "train.log")
+            publish(Path(tmp), remote_dir(run), ["train.log"])
+
+
+def sync_epoch(path, signal_ready=None):
+    run = path.parent
+    if (run.parent.parent != RUNS or run.parent.name not in EPOCHS
+            or not re.fullmatch(r"epoch-\d{3}\.pt", path.name)):
+        raise SystemExit("Invalid checkpoint path")
+    started = time.monotonic()
+    if signal_ready is None:
+        upload_checkpoint(path, background=False)
+        if run.parent.name == "flickr30k":
+            validate_flickr(run, path)
+    else:
+        print(f"[Drive] Uploading {path.name} in the background.", flush=True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            upload = pool.submit(upload_checkpoint, path, background=True)
+
+            def release_gpu():
+                if upload.done():
+                    upload.result()  # Report known errors before releasing training.
+                print(f"[Train] {path.stem} GPU work complete in {time.monotonic()-started:.1f}s after save.",
+                      flush=True)
+                signal_ready()
+
+            if run.parent.name == "flickr30k":
+                validate_flickr(run, path, release_gpu=release_gpu, checkpoint_uploaded=upload.result)
+            else:
+                release_gpu()
+            upload.result()
     prune_checkpoints(run, path)
+    print(f"[Drive] {path.stem} backup complete in {time.monotonic()-started:.1f}s.", flush=True)
 
 
 def training_flags(ds):
@@ -309,7 +347,11 @@ def execute(script, flags, log=None):
         subprocess.run(cmd, cwd=DATA, stderr=subprocess.STDOUT, check=True)
         return
     # Mirror output to the terminal and to the checkpointed training log.
-    with subprocess.Popen(cmd, cwd=DATA, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    env = os.environ.copy()
+    env.pop("IFCAP_ASYNC_EPOCHS", None)
+    if os.name == "posix" and "--epochs" in flags and "--smoke" not in flags:
+        env["IFCAP_ASYNC_EPOCHS"] = flags[flags.index("--epochs")+1]
+    with subprocess.Popen(cmd, cwd=DATA, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as child:
         for line in child.stdout:
             log.write(line)
@@ -398,7 +440,8 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
         else:
             setup_data(ds)
     epochs = JOINT_EPOCHS if joint else EPOCHS[ds]
-    config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "retention": RETENTION}
+    config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "retention": RETENTION,
+              "epoch_sync": "background-v1" if os.name == "posix" else "blocking"}
     extra = ["--out_dir", str(run)]
     extension = repair and run.name == REPAIR_EXTENSION
     if disc:
@@ -627,12 +670,14 @@ def repetition_stats(predictions):
     return {"images": len(predictions), "repeat5": repeated, "single_word_loop": single}
 
 
-def validate_flickr(run, checkpoint):
+def validate_flickr(run, checkpoint, *, release_gpu=None, checkpoint_uploaded=None):
     epoch = int(checkpoint.stem.split("-")[1])
     index = run / "best.json"
     previous = json.loads(index.read_bytes()) if index.exists() else {"history": []}
     history = previous["history"]
     if len(history) == epoch:
+        if release_gpu:
+            release_gpu()
         return
     if [row["epoch"] for row in history] != list(range(1, epoch)):
         raise SystemExit("Incomplete validation history. Check the run ID and Drive files.")
@@ -655,11 +700,17 @@ def validate_flickr(run, checkpoint):
     execute("consensus_run.py" if consensus or repair or disc else "binding_run.py" if binding else "validation.py", flags)
     pred = out / "flickr30k_generated_captions.json"
     flickr_val.check_predictions(pred, "val")
+    if release_gpu:
+        release_gpu()
     metrics = out / "metrics-fast.json"
     subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics)],
                    cwd=DATA, check=True)
     scores = json.loads(metrics.read_bytes())["scores_x100"]
     history.append({"epoch": epoch, "val_cider": scores["CIDEr"], "scores_x100": scores})
+    if checkpoint_uploaded:
+        # Never publish selection or rotate files ahead of a restorable full state.
+        print(f"[Val] Epoch {epoch} CIDEr {scores['CIDEr']:.4f}. Drive confirmation pending.", flush=True)
+        checkpoint_uploaded()
     if semantic:
         history[-1]["representation"] = json.loads((out / "representation.json").read_bytes())
         push(out, "representation.json")
@@ -1009,6 +1060,10 @@ def main():
     os.environ.update(HF_HUB_OFFLINE="1", IFCAP_CLIP_DIR=str(MODELS))
     if len(sys.argv) == 3 and sys.argv[1] == "sync-epoch":
         sync_epoch(Path(sys.argv[2]).resolve())
+        return
+    if len(sys.argv) == 4 and sys.argv[1] == "sync-epoch":
+        with os.fdopen(int(sys.argv[3]), "wb", buffering=0) as pipe:
+            sync_epoch(Path(sys.argv[2]).resolve(), signal_ready=lambda: pipe.write(b"1"))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["setup", "auto", "run", "resume", "status", "logs", "eval", "score"])

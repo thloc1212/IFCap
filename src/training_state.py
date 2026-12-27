@@ -30,7 +30,12 @@ def save_epoch(directory, epoch, loss, model, optimizer, scheduler, scaler):
         encoding="utf-8",
     )
     launcher = Path(__file__).resolve().parents[1] / "tools" / "molab.py"
-    subprocess.run([sys.executable, str(launcher), "sync-epoch", str(path)], check=True)
+    epochs = os.environ.get("IFCAP_ASYNC_EPOCHS")
+    if epochs:
+        from epoch_sync import backup
+        backup.submit(launcher, path, final=epoch >= int(epochs))
+    else:
+        subprocess.run([sys.executable, str(launcher), "sync-epoch", str(path)], check=True)
 
 
 def restore_epoch(path, model, optimizer, scheduler, scaler):
