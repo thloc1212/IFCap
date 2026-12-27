@@ -15,6 +15,7 @@ from CaptionsDataset import PEOPLE_VOCABS
 from ClipCap import ClipCaptionModel
 from consensus import CaptionBank, LocalMapper, load_index, unit
 from repair import RepairBank, RepairMapper, RECONSTRUCTION, VERIFICATION
+from discriminator import EvidenceMapper, FilterBank, load_triples, WEIGHT as DISC_WEIGHT
 from load_annotations import load_stopwords, load_entities_text
 from reliance import clean_loss, encode
 from reliance_probe import greedy
@@ -34,7 +35,7 @@ def hard_prompts(bank, near):
 RELEASE_FILE = "caption_flickr30k_image_flickr30k_7.json"
 
 
-def released_inputs(bank, image_ids, root=Path("annotations")):
+def released_inputs(bank, image_ids, root=Path("annotations"), *, count=5):
     """Map the official test retrieval to the unnormalized CLIP features used by IFCap."""
     sentences = json.loads((root / "retrieved_sentences" / RELEASE_FILE).read_bytes())
     counts = json.loads((root / "retrieved_entity" / RELEASE_FILE).read_bytes())
@@ -47,7 +48,7 @@ def released_inputs(bank, image_ids, root=Path("annotations")):
         if len(captions) != 7 or any(s not in index for s in captions):
             raise ValueError(f"Invalid IFCap retrieval for {key}")
         # Preserve published order and counts, including repeated mentions.
-        result[key] = ([index[s] for s in captions[:5]], [w for n, w in counts[key] if n >= 3])
+        result[key] = ([index[s] for s in captions[:count]], [w for n, w in counts[key] if n >= 3])
     return result
 
 
@@ -111,9 +112,13 @@ def train(args, bank, model, tok):
     state = model, opt, schedule, scaler
     if not torch.equal(mapper.signature, expected):
         raise ValueError("Train corpus changed on resume")
-    name = "Repair" if args.repair else "Consensus"
+    name = "Discriminator" if args.disc else "Repair" if args.repair else "Consensus"
     local = 12 if args.repair else 8
-    print(f"{name}: {len(ids)} captions, online top 64, local {local}, window +/-2, "
+    bank_info = f"online top 64, local {local}, window +/-2"
+    if args.disc:
+        tables = load_triples(args.out_dir,bank)
+        bank_info = f"top 7 excluding siblings, conflict/neutral {len(tables[0])}/{len(tables[1])}"
+    print(f"{name}: {len(ids)} captions, {bank_info}, "
           f"batch {args.bs}, {device}, BF16={bf16}, epoch {start+1}", flush=True)
     model.train()
     for epoch in range(start+1, args.epochs+1):
@@ -123,22 +128,30 @@ def train(args, bank, model, tok):
             opt.zero_grad(set_to_none=True)
             idx = ix.to(device)
             q = noise_injection(bank.normal[idx], variance=.016, device=device)
-            memory = bank.evidence(q, idx)
             rows = ix.tolist()
-            prompts = [sorted(set(entities_process(args, bank.nouns[j], stop, PEOPLE_VOCABS, objects)))
-                       for j in rows]
+            if args.disc:
+                memory,prompts = mapper.prepare(bank,q,bank.neighbors(q,idx))
+                prompts = [[w for w in words if random.random()>=args.prob_of_random_mask] for words in prompts]
+            else:
+                memory = bank.evidence(q, idx)
+                prompts = [sorted(set(entities_process(args, bank.nouns[j], stop, PEOPLE_VOCABS, objects)))
+                           for j in rows]
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
                 ce_loss = clean_loss(model, tok, q, memory, prompts, [ids[j] for j in rows])
             recover = verify = ce_loss.new_zeros(())
             if args.repair:
                 recover, verify = mapper.auxiliary(memory, bank.sets[idx], bank.normal[idx])
             loss = ce_loss + RECONSTRUCTION * recover + VERIFICATION * verify
+            if args.disc:
+                aux = mapper.auxiliary(bank,tables)
+                loss = ce_loss + DISC_WEIGHT*aux
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
             if args.smoke:
                 if (bank.codes[memory.near] == bank.codes[idx, None]).any():
                     raise ValueError("Target leaked into retrieval")
-                layers = ((mapper.window.qkv, mapper.verify[-1], mapper.gate, mapper.restore[-1])
+                layers = ((mapper.scorer[0],mapper.scorer[-1],mapper.base.rt_linear) if args.disc else
+                          (mapper.window.qkv, mapper.verify[-1], mapper.gate, mapper.restore[-1])
                           if args.repair else (mapper.window.qkv, mapper.stats, mapper.gate, mapper.cross.out_proj))
                 for layer in layers:
                     grad = layer.weight.grad
@@ -146,20 +159,26 @@ def train(args, bank, model, tok):
                         raise ValueError(f"Missing training signal in {layer}")
             opt.step()
             schedule.step()
-            total += torch.stack((ce_loss.detach(), mapper.last_gain.mean(), mapper.last_mass[:, 0].mean(),
-                                  recover.detach(), verify.detach()))
+            if args.disc:
+                total += torch.stack((ce_loss.detach(),memory.bias.detach().abs().mean(),
+                                      memory.probs[:,:,1].detach().mean(),aux.detach(),loss.detach()))
+            else:
+                total += torch.stack((ce_loss.detach(), mapper.last_gain.mean(), mapper.last_mass[:, 0].mean(),
+                                      recover.detach(), verify.detach()))
             if step == 1 or step % 50 == 0 or step == batches:
                 ce, gain, mass, rec, ver = (total / step).tolist()
                 detail = f"recover {rec:.5f} verify {ver:.5f}" if args.repair else f"attention on consensus {mass:.2%}"
-                print(f"{name} epoch {epoch}/{args.epochs} batch {step}/{batches} CE {ce:.5f} "
-                      f"gate {gain:.4f} {detail}", flush=True)
+                detail = (f"disc {rec:.5f} abs_bias {gain:.4f} conflict {mass:.4f}" if args.disc
+                          else f"gate {gain:.4f} {detail}")
+                print(f"{name} epoch {epoch}/{args.epochs} batch {step}/{batches} CE {ce:.5f} {detail}", flush=True)
             if args.smoke:
-                print("Smoke passed. Gradient reached local attention and gate. No self retrieval.", flush=True)
+                print("Smoke passed. Branch gradients verified. No self retrieval.", flush=True)
                 return
         opt.zero_grad(set_to_none=True)
         if gpu:
             torch.cuda.empty_cache()
-        save_epoch(args.out_dir, epoch, ce + RECONSTRUCTION * rec + VERIFICATION * ver, *state)
+        mean_loss = ver if args.disc else ce + RECONSTRUCTION * rec + VERIFICATION * ver
+        save_epoch(args.out_dir, epoch, mean_loss, *state)
 
 
 @torch.inference_mode()
@@ -178,23 +197,30 @@ def evaluate(args, bank, model, tok):
         rows = pickle.load(f)
     release = None
     if args.released_base:
-        release = released_inputs(bank, [k for k, _, _ in rows])
-        print("IFCap released soft top 5 + hard counts >= 3. Online B/32 evidence unchanged.",
-              flush=True)
+        release = released_inputs(bank, [k for k, _, _ in rows],count=7 if args.disc else 5)
+        print("Using IFCap released soft top 5 + hard counts >= 3.",flush=True)
     if args.debug:
         rows = rows[:1]
     predictions = []
     for start in range(0, len(rows), args.bs):
         block = rows[start:start+args.bs]
         q = unit(torch.stack([v for _, v, _ in block]).to(args.device))
-        memory = bank.evidence(q)
-        if release is None:
-            prompts = hard_prompts(bank, memory.near)
+        if args.disc:
+            if release is None:
+                near,original = bank.neighbors(q),None
+            else:
+                ids,original = zip(*(release[k] for k,_,_ in block))
+                near = torch.tensor(ids,device=q.device)
+            memory,prompts = mapper.prepare(bank,q,near,original)
         else:
-            memory, prompts = swap_base(bank, memory, release, [k for k, _, _ in block])
+            memory = bank.evidence(q)
+            if release is None:
+                prompts = hard_prompts(bank, memory.near)
+            else:
+                memory, prompts = swap_base(bank, memory, release, [k for k, _, _ in block])
         inputs, lengths = encode(model, tok, q, memory, prompts, [[] for _ in block])
         generated = greedy(model, tok, inputs, lengths)
-        if not mapper.disabled:
+        if not mapper.disabled and not args.disc:
             gains, masses = mapper.last_gain.tolist(), mapper.last_mass.tolist()
             if args.repair:
                 cosines = mapper.last_cos.tolist()
@@ -203,8 +229,11 @@ def evaluate(args, bank, model, tok):
             row = dict(image_name=key, split=args.split, prediction=generated[i], captions=refs,
                        detected_objects=prompts[i])
             if release is not None:
-                row["released_soft_rows"] = release[key][0]
-            if not mapper.disabled and args.repair:
+                row["released_soft_rows"] = release[key][0][:5]
+            if args.disc:
+                row.update(train_rows=near[i].tolist(),disc_probs=memory.probs[i].tolist(),
+                           attention_bias=memory.bias[i].tolist(),filter_enabled=not mapper.disabled)
+            elif not mapper.disabled and args.repair:
                 row.update(gate=gains[i], query_cosine=cosines[i], local_train_rows=local_ids[i],
                            evidence_mass=masses[i])
             elif not mapper.disabled:
@@ -213,7 +242,7 @@ def evaluate(args, bank, model, tok):
                            local_attention=masses[i], gate=gains[i])
             predictions.append(row)
         if start == 0 or len(predictions) == len(rows) or (release and start % (4 * args.bs) == 0):
-            name = "Repair" if args.repair else "Consensus"
+            name = "Discriminator" if args.disc else "Repair" if args.repair else "Consensus"
             print(f"{name} {args.split} local={not mapper.disabled}: {len(predictions)}/{len(rows)}",
                   flush=True)
     out = Path(args.out_dir) / "flickr30k_generated_captions.json"
@@ -237,8 +266,12 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--no_evidence", action="store_true")
     parser.add_argument("--repair", action="store_true", help="Recover the query before IFCap mapping")
+    parser.add_argument("--disc",action="store_true",help="Filter retrieved evidence using train-only triples")
     parser.add_argument("--released_base", action="store_true", help="Use IFCap test retrieval for base prompts only")
     args = parser.parse_args()
+    if args.disc and (args.repair or args.cosine_from_epoch is not None or
+                      (args.split=="test" and not args.released_base)):
+        parser.error("The discriminator is a standalone run and needs released retrieval on test")
     if args.repair and args.split == "test" and not args.released_base:
         parser.error("Repair test requires the frozen IFCap base retrieval")
     if args.released_base and args.split != "test":
@@ -253,14 +286,15 @@ def main():
     torch.set_num_threads(min(4, torch.get_num_threads()))
     Path(args.out_dir).mkdir(exist_ok=True, parents=True)
     cache = Path(os.environ["IFCAP_HOME"]) / "cache"
-    data = load_index(cache, readout=not args.repair)
-    bank = (RepairBank if args.repair else CaptionBank)(data, args.device)
+    data = load_index(cache, readout=not (args.repair or args.disc))
+    bank = (FilterBank if args.disc else RepairBank if args.repair else CaptionBank)(data, args.device)
     del data
     print(f"Training bank {bank.sha[:12]}, {len(bank.texts)} captions, "
           f"{len(bank.idf)-1} word types", flush=True)
     tok = AutoTokenizer.from_pretrained(args.language_model)
     model = ClipCaptionModel(args, gpt_type=args.language_model, soft_prompt_first=True, k=5)
-    model.mapping_network = (RepairMapper if args.repair else LocalMapper)(model.mapping_network, bank)
+    mapper = EvidenceMapper if args.disc else RepairMapper if args.repair else LocalMapper
+    model.mapping_network = mapper(model.mapping_network, bank)
     model.to(args.device)
     if args.split == "train":
         train(args, bank, model, tok)

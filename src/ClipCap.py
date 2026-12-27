@@ -74,6 +74,12 @@ class MultiHeadAttention(nn.Module):
         keys_values = self.to_keys_values(key_value).reshape(b, m, 2, self.num_heads, self.head_size) # (batch_size, m_seq, 2, num_heads, head_size)
         keys, values = keys_values[:, :, 0], keys_values[:, :, 1] # (batch_size, m_seq, num_heads, head_size), (batch_size, m_seq, num_heads, head_size)
         attention = torch.einsum('bnhd,bmhd->bnmh', queries, keys) * self.scale # (batch_size, n_seq, m_seq, num_heads)
+        if mask is not None and mask.is_floating_point():
+            # A per-caption log prior, shared by the projected queries and heads.
+            if mask.shape != (b, m):
+                raise ValueError("Expected one attention bias per retrieved caption")
+            attention = attention + mask[:, None, :, None].to(attention.dtype)
+            mask = None
         
         if mask is not None:
             if mask.dim() == 2:
