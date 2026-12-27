@@ -118,6 +118,9 @@ class ConsensusTests(unittest.TestCase):
     def test_token_disc_reuses_labels_on_resume_and_tests_once(self):
         self.check_run("token-disc")
 
+    def test_relation_resume_and_control(self):
+        self.check_run("relations")
+
     def check_run(self, mode):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -136,31 +139,45 @@ class ConsensusTests(unittest.TestCase):
 
             def simulate(script, flags, log=None):
                 if script == "evidence_mining.py":
-                    self.assertIn(mode, ("disc","token-disc"))
+                    self.assertIn(mode, ("disc","token-disc","relations"))
                     mined.append(True)
                     path = run / "triples.npz"
                     path.write_bytes(b"offline")
                     molab.write_json(run/"triples.json",dict(sha256=molab.digest(path), counts={}))
                     return
                 if script == "token_mining.py":
-                    self.assertEqual(mode,"token-disc")
+                    self.assertIn(mode,("token-disc","relations"))
                     mined.append(True)
                     path = run/"token_labels.npz"
                     path.write_bytes(b"offline token supervision")
                     molab.write_json(run/"token_labels.json",dict(sha256=molab.digest(path), counts={}))
+                    return
+                if script == "relation_index.py":
+                    self.assertEqual(mode,"relations")
+                    path = run/"relations.npz"
+                    path.write_bytes(b"offline links")
+                    molab.write_json(run/"relations.json",dict(sha256=molab.digest(path),labels=13))
+                    mined.append(True)
+                    return
+                if script == "relation_audit.py":
+                    self.assertEqual(mode,"relations")
+                    self.assertTrue(Path(flags[1]).is_file() and Path(flags[3]).is_file())
+                    molab.write_json(run/"relation-audit.json",dict(on={},off={}))
+                    (run/"relation-audit.csv").touch()
                     return
                 self.assertEqual(script, "consensus_run.py")
                 split = flags[flags.index("--split")+1]
                 self.assertEqual("--repair" in flags, mode == "repair")
                 self.assertEqual("--disc" in flags, mode == "disc")
                 self.assertEqual("--token-disc" in flags, mode == "token-disc")
+                self.assertEqual("--relations" in flags, mode == "relations")
                 self.assertEqual("--released_base" in flags, mode != "consensus" and split == "test")
                 off = "--no_evidence" in flags
                 calls.append((split, off))
                 if split == "train":
                     self.assertEqual(flags[flags.index("--bs")+1], "256" if mode == "consensus" else "384")
                     self.assertEqual(flags[flags.index("--warmup_steps")+1],
-                                     {"consensus":"1041","repair":"694","disc":"69","token-disc":"69"}[mode])
+                                     {"consensus":"1041","repair":"694","disc":"69","token-disc":"69","relations":"69"}[mode])
                     if "--smoke" in flags:
                         return
                     e = 1 + int("--resume_state" in flags)
@@ -207,7 +224,12 @@ class ConsensusTests(unittest.TestCase):
             self.assertEqual(calls.count(("test", False)), 1)
             result = json.loads((run / "comparison.json").read_bytes())
             self.assertEqual(result["best_epoch"], 1)
-            if mode in ("disc","token-disc"):
+            if mode=="relations":
+                self.assertEqual(len(mined),3)
+                self.assertEqual(result["validation_relations"]["delta_cider"],11)
+                self.assertEqual(result["validation_relations"]["audit"],dict(on={},off={}))
+                self.assertEqual(result["test"]["1"]["delta_vs_token_01"]["CIDEr"],-11.8928)
+            elif mode in ("disc","token-disc"):
                 self.assertEqual(result["validation_discriminator"]["delta_cider"],11)
                 self.assertEqual(len(mined),2 if mode=="token-disc" else 1)
                 if mode=="token-disc":

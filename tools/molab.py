@@ -74,6 +74,8 @@ def is_disc(run):
 
 
 def disc_flag(run):
+    if run.name.startswith("relations-"):
+        return "--relations"
     return "--token-disc" if run.name.startswith("token-") else "--disc"
 
 
@@ -391,7 +393,7 @@ def ensure_triples(run, names, output):
     if verified_epochs(names):
         raise SystemExit("Cannot replace the discriminator supervision of an existing checkpoint")
     source = run.with_name("disc-01")
-    if disc_flag(run) == "--token-disc" and {"triples.json","triples.npz"} <= listing(source):
+    if disc_flag(run) in ("--token-disc", "--relations") and {"triples.json","triples.npz"} <= listing(source):
         # Only precomputed text candidates, never weights, scores or generated captions.
         sha = "51fcea8b222d97106493c44c09d53eaa51aaa437583a7de8c2367f0a6345f37c"
         meta = json.loads(fetch(source,"triples.json").read_bytes())
@@ -418,6 +420,19 @@ def ensure_tokens(run, names, output):
     execute("token_mining.py",["--device",DEVICE,"--out_dir",str(run)],output)
     push(run,"token_labels.npz")
     push(run,"token_labels.json")
+
+
+def ensure_relations(run, names, output=None):
+    if "relations.json" in names:
+        meta = json.loads(fetch(run,"relations.json").read_bytes())
+        fetch(run,"relations.npz",meta["sha256"])
+        print("Verified relation index",meta["labels"],flush=True)
+        return
+    if verified_epochs(names) or output is None:
+        raise SystemExit("Missing relation index for an existing checkpoint")
+    execute("relation_index.py",["--out_dir",str(run)],output)
+    push(run,"relations.npz")
+    push(run,"relations.json")
 
 
 def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, semantic=False,
@@ -452,10 +467,15 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
             variance=.016, base_k=5, hard_k=7, train_mask=.4, branch_lr=1e-4,
             triplets_per_type=64, auxiliary=.1, training="grouped train texts + frozen NLI pseudo-labels",
             labels=["same_scene", "conflict", "unknown"], optimizer="AdamW", scheduler="linear")
-        if disc_flag(run) == "--token-disc":
+        if disc_flag(run) in ("--token-disc", "--relations"):
             config["discriminator"].update(labels=["support","conflict","unknown"],unit="word occurrence",
                 window=5, gain=.25, veto=.60, training="online group support + matched NLI repairs")
-            print("Single-stage token discriminator, IFCap mapping and GPT-2.", flush=True)
+            if disc_flag(run)=="--relations":
+                config["relations"] = dict(parser="en_core_web_sm-3.8.0",support=2,weight=.05,
+                                           control="disable relation residual only",prior="CLIP text ridge")
+                print("One stage. Relation reader, token filter, mapping and pretrained GPT-2.",flush=True)
+            else:
+                print("Single-stage token discriminator, IFCap mapping and GPT-2.", flush=True)
         else:
             print("Fresh training. Discriminator, IFCap mapping and GPT-2 in one stage.", flush=True)
     elif repair:
@@ -565,6 +585,8 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
             else:
                 write_json(run / "best.json", {"history": []})
         if verified_epochs(names):
+            if disc and disc_flag(run)=="--relations":
+                ensure_relations(run,names)
             checkpoint = restore(run, names)
             if ds == "flickr30k":
                 # A session can stop between checkpoint verification and validation.
@@ -591,8 +613,10 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
                 ensure_fidf(run, names, output)
             if disc:
                 ensure_triples(run, names, output)
-                if disc_flag(run) == "--token-disc":
+                if disc_flag(run) in ("--token-disc", "--relations"):
                     ensure_tokens(run,names,output)
+                if disc_flag(run)=="--relations" and not verified_epochs(names):
+                    ensure_relations(run,names,output)
             smoke_args = extra if extension else ["--out_dir", str(run)]
             execute(script, [*flags, *smoke_args, "--smoke"], output)
             print("Smoke batch passed. Starting training.", flush=True)
@@ -726,7 +750,7 @@ def validate_flickr(run, checkpoint, *, release_gpu=None, checkpoint_uploaded=No
                  "mean_query_cosine": sum(row["query_cosine"] for row in rows)/len(rows)}
         history[-1]["repair"] = stats
         print("Validation query repair:", stats, flush=True)
-    if disc and disc_flag(run) == "--token-disc":
+    if disc and disc_flag(run) in ("--token-disc", "--relations"):
         rows = json.loads(pred.read_bytes())
         stats = dict(zip(("support","conflict","unknown"),
                          map(sum,zip(*(row["token_counts"] for row in rows)))))
@@ -809,6 +833,19 @@ def consensus_control(run, best):
     scores = json.loads(metrics.read_bytes())["scores_x100"]
     push(out, "eval-config.json", pred.name, metrics.name)
     if is_disc(run):
+        if disc_flag(run)=="--relations":
+            result = {"epoch":best["epoch"],"with_relations":best["scores_x100"],
+                      "without_relations":scores,"token_filter":"on in both passes",
+                      "delta_cider":round(best["val_cider"]-scores["CIDEr"],4)}
+            selected = run / "validation" / f"epoch-{best['epoch']:03d}"
+            original = selected / pred.name
+            if not original.exists():
+                original = fetch(selected,pred.name)
+            execute("relation_audit.py",["--on",str(original),"--off",str(pred),"--out_dir",str(run)])
+            result["audit"] = json.loads((run/"relation-audit.json").read_bytes())
+            push(run,"relation-audit.csv","relation-audit.json")
+            print("Best validation, relations on/off:",result,flush=True)
+            return result
         result = {"epoch": best["epoch"], "with_filter": best["scores_x100"], "without_filter": scores,
                   "delta_cider": round(best["val_cider"] - scores["CIDEr"], 4)}
         print("Best validation, discriminator on/off:", result, flush=True)
@@ -863,7 +900,8 @@ def compare_flickr(run):
     disc = is_disc(run)
     adapted = is_cpul(run) or joint or is_srr(run) or binding or semantic or consensus or repair or disc
     if disc:
-        report["validation_discriminator"] = consensus_control(run, best)
+        key = "validation_relations" if disc_flag(run)=="--relations" else "validation_discriminator"
+        report[key] = consensus_control(run, best)
     if repair:
         report["validation_repair"] = consensus_control(run, best)
         if run.name == REPAIR_EXTENSION:
@@ -884,6 +922,8 @@ def compare_flickr(run):
                  "delta_vs_consensus": comparison["eval-consensus-01"]["delta_x100"]}
         if run.name == REPAIR_EXTENSION or disc:
             entry["delta_vs_repair_02"] = comparison["repair-02"]["delta_x100"]
+        if disc and disc_flag(run)=="--relations":
+            entry["delta_vs_token_01"] = comparison["token-01"]["delta_x100"]
         report["test"][str(epoch)] = entry
         if epoch == best["epoch"]:
             report["delta_vs_repro_02"] = entry["delta_vs_repro_02"]
@@ -975,6 +1015,8 @@ def evaluate(args, run):
         if repair:
             flags.extend(["--repair", "--released_base"])
         if disc:
+            if disc_flag(run)=="--relations" and not all((run/n).is_file() for n in ("relations.npz","relations.json")):
+                ensure_relations(run,listing(run))
             flags.extend([disc_flag(run), "--released_base"])
         if args.run_id and is_semantic(run):
             flags.append("--semantic")
@@ -1076,6 +1118,7 @@ def main():
     mode.add_argument("--repair", action="store_true", help="Single-stage query reconstruction")
     mode.add_argument("--extend-repair", action="store_true", help="Continue repair-02 for 10 more epochs")
     mode.add_argument("--disc", action="store_true", help="Train grouped-text evidence discriminator")
+    mode.add_argument("--relations", action="store_true", help="Read directed train text relations")
     mode.add_argument("--token-disc", action="store_true", help="Discriminate individual retrieval tokens")
     mode.add_argument("--semantic", action="store_true", help="One-stage shared representation adapter")
     mode.add_argument("--binding", action="store_true", help="Single-stage semantic binding memory")
@@ -1096,7 +1139,12 @@ def main():
         parser.error("Use --token-disc with a dedicated Flickr30k token-* run ID")
     if cmd in ("auto","run","resume") and (args.run_id or "").startswith("token-") and not args.token_disc:
         parser.error("A token-* run requires --token-disc")
-    args.disc = args.disc or args.token_disc
+    if args.relations and (cmd not in ("auto","run","resume") or ds!="flickr30k"
+                           or not (args.run_id or "").startswith("relations-")):
+        parser.error("Use --relations with a dedicated Flickr30k relations-* run ID")
+    if cmd in ("auto","run","resume") and (args.run_id or "").startswith("relations-") and not args.relations:
+        parser.error("A relations-* run requires --relations")
+    args.disc = args.disc or args.token_disc or args.relations
     if args.released_test:
         if ((cmd, ds, args.run_id) != ("auto", "flickr30k", RELEASED_TEST)
                 or args.epoch is not None or args.debug or args.full):

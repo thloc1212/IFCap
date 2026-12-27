@@ -17,6 +17,7 @@ from consensus import CaptionBank, LocalMapper, load_index, unit
 from repair import RepairBank, RepairMapper, RECONSTRUCTION, VERIFICATION
 from discriminator import EvidenceMapper, FilterBank, load_triples, WEIGHT as DISC_WEIGHT
 from token_filter import TokenBank, TokenMapper, load_targets, trace
+from relation_mapper import RelationBank, RelationMapper, WEIGHT as LINK_WEIGHT, describe
 from load_annotations import load_stopwords, load_entities_text
 from reliance import clean_loss, encode
 from reliance_probe import greedy
@@ -113,6 +114,8 @@ def train(args, bank, model, tok):
     state = model, opt, schedule, scaler
     if not torch.equal(mapper.signature, expected):
         raise ValueError("Train corpus changed on resume")
+    if args.relations and bytes(mapper.relation_signature.tolist()).hex()!=bank.index_digest:
+        raise ValueError("Relation index changed on resume")
     name = "Discriminator" if args.disc else "Repair" if args.repair else "Consensus"
     local = 12 if args.repair else 8
     bank_info = f"online top 64, local {local}, window +/-2"
@@ -120,6 +123,9 @@ def train(args, bank, model, tok):
         name = "Token discriminator"
         tables = load_targets(args.out_dir,bank)
         bank_info = f"top 7 excluding siblings, {len(tables.matched)} matched token flips"
+        if args.relations:
+            name = "Relation"
+            bank_info += f", {len(bank.links)-1} directed links"
     elif args.disc:
         tables = load_triples(args.out_dir,bank)
         bank_info = f"top 7 excluding siblings, conflict/neutral {len(tables[0])}/{len(tables[1])}"
@@ -129,6 +135,7 @@ def train(args, bank, model, tok):
     for epoch in range(start+1, args.epochs+1):
         order = torch.randperm(len(ids))[:batches * args.bs].view(-1, args.bs)
         total = torch.zeros(5, device=device)
+        link_total = torch.zeros(3,device=device)
         for step, ix in enumerate(order, 1):
             opt.zero_grad(set_to_none=True)
             idx = ix.to(device)
@@ -148,9 +155,14 @@ def train(args, bank, model, tok):
                 recover, verify = mapper.auxiliary(memory, bank.sets[idx], bank.normal[idx])
             loss = ce_loss + RECONSTRUCTION * recover + VERIFICATION * verify
             if args.disc:
-                aux = (mapper.auxiliary(bank,tables,idx,memory) if args.token_disc
+                tokens = memory.tokens if args.relations else memory
+                aux = (mapper.auxiliary(bank,tables,idx,tokens) if args.token_disc
                        else mapper.auxiliary(bank,tables))
                 loss = ce_loss + DISC_WEIGHT*aux
+                if args.relations:
+                    link_loss,eligible,rivals = mapper.supervision(bank,idx,memory)
+                    loss = loss + LINK_WEIGHT*link_loss
+                    link_total += torch.stack((link_loss.detach(),eligible,rivals))
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
             if args.smoke:
@@ -161,6 +173,8 @@ def train(args, bank, model, tok):
                           if args.repair else (mapper.window.qkv, mapper.stats, mapper.gate, mapper.cross.out_proj))
                 if args.token_disc:
                     layers += (mapper.window,mapper.project)
+                if args.relations:
+                    layers += (mapper.out,mapper.preference[-1],mapper.project_text)
                 for layer in layers:
                     grad = layer.weight.grad
                     if grad is None or not grad.norm().item() > 0 or not torch.isfinite(loss):
@@ -168,9 +182,9 @@ def train(args, bank, model, tok):
             opt.step()
             schedule.step()
             if args.token_disc:
-                count = memory.ids.ne(0).sum().clamp_min(1)
-                total += torch.stack((ce_loss.detach(),memory.signed.detach().abs().sum()/count,
-                                      memory.probs[...,1].detach().sum()/count,aux.detach(),loss.detach()))
+                count = tokens.ids.ne(0).sum().clamp_min(1)
+                total += torch.stack((ce_loss.detach(),tokens.signed.detach().abs().sum()/count,
+                                      tokens.probs[...,1].detach().sum()/count,aux.detach(),loss.detach()))
             elif args.disc:
                 total += torch.stack((ce_loss.detach(),memory.bias.detach().abs().mean(),
                                       memory.probs[:,:,1].detach().mean(),aux.detach(),loss.detach()))
@@ -184,6 +198,10 @@ def train(args, bank, model, tok):
                           else f"gate {gain:.4f} {detail}")
                 if args.token_disc:
                     detail = f"token_loss {rec:.5f} abs_weight {gain:.4f} mean_p_conflict {mass:.4f}"
+                if args.relations:
+                    rank,active,rivals = (link_total/step).tolist()
+                    detail += (f" link_loss {rank:.4f} active {active/args.bs:.1%} "
+                               f"rivals {rivals/args.bs:.1%} gain {mapper.gain.detach().tanh().item():.4f}")
                 print(f"{name} epoch {epoch}/{args.epochs} batch {step}/{batches} CE {ce:.5f} {detail}", flush=True)
             if args.smoke:
                 print("Smoke passed. Branch gradients verified. No self retrieval.", flush=True)
@@ -206,6 +224,11 @@ def evaluate(args, bank, model, tok):
     del state, weights
     model.eval()
     mapper.disabled = args.no_evidence
+    if getattr(args,'relations',False):
+        if bytes(mapper.relation_signature.tolist()).hex()!=bank.index_digest:
+            raise ValueError("Wrong relation index for evaluation")
+        mapper.disabled = False
+        mapper.no_relations = args.no_evidence
     path = Path("annotations/flickr30k") / (args.split + "_captions_ViT-B32.pickle")
     with path.open("rb") as f:
         rows = pickle.load(f)
@@ -245,7 +268,12 @@ def evaluate(args, bank, model, tok):
             if release is not None:
                 row["released_soft_rows"] = release[key][0][:5]
             if getattr(args,'token_disc',False):
-                row.update(trace(bank,memory,i,detail=args.split=='test' or start+i<16,
+                tokens = memory
+                if getattr(args,'relations',False):
+                    tokens = memory.tokens
+                    row.update(relations_enabled=not mapper.no_relations,
+                               top_relations=describe(bank,memory,i))
+                row.update(trace(bank,tokens,i,detail=args.split=='test' or start+i<16,
                                  validation_refs=refs if args.split=='val' else None),
                            filter_enabled=not mapper.disabled)
             elif args.disc:
@@ -263,7 +291,9 @@ def evaluate(args, bank, model, tok):
             name = "Discriminator" if args.disc else "Repair" if args.repair else "Consensus"
             if getattr(args,'token_disc',False):
                 name = "Token discriminator"
-            print(f"{name} {args.split} local={not mapper.disabled}: {len(predictions)}/{len(rows)}",
+            if getattr(args,'relations',False):
+                name = "Relation"
+            print(f"{name} {args.split} local={not args.no_evidence}: {len(predictions)}/{len(rows)}",
                   flush=True)
     out = Path(args.out_dir) / "flickr30k_generated_captions.json"
     out.write_text(json.dumps(predictions, ensure_ascii=False, allow_nan=False), encoding="utf-8")
@@ -288,10 +318,12 @@ def main():
     parser.add_argument("--repair", action="store_true", help="Recover the query before IFCap mapping")
     parser.add_argument("--disc",action="store_true",help="Filter retrieved evidence using train-only triples")
     parser.add_argument("--token-disc",action="store_true",help="Classify each retrieved word occurrence")
+    parser.add_argument("--relations",action="store_true",help="Learn CLIP-grounded relation preferences")
     parser.add_argument("--released_base", action="store_true", help="Use IFCap test retrieval for base prompts only")
     args = parser.parse_args()
-    if args.token_disc and args.disc:
+    if sum((args.relations,args.token_disc,args.disc))>1:
         parser.error("Choose one evidence classifier")
+    args.token_disc = args.token_disc or args.relations
     args.disc = args.disc or args.token_disc
     if args.disc and (args.repair or args.cosine_from_epoch is not None or
                       (args.split=="test" and not args.released_base)):
@@ -312,13 +344,19 @@ def main():
     cache = Path(os.environ["IFCAP_HOME"]) / "cache"
     data = load_index(cache, readout=not (args.repair or args.disc))
     bank_cls = TokenBank if args.token_disc else FilterBank if args.disc else RepairBank if args.repair else CaptionBank
-    bank = bank_cls(data, args.device)
+    if args.relations:
+        folder = Path(args.out_dir) if args.split=="train" else Path(args.checkpoint).parent
+        bank = RelationBank(data,args.device,folder,training=args.split=="train")
+    else:
+        bank = bank_cls(data, args.device)
     del data
     print(f"Training bank {bank.sha[:12]}, {len(bank.texts)} captions, "
           f"{len(bank.idf)-1} word types", flush=True)
     tok = AutoTokenizer.from_pretrained(args.language_model)
     model = ClipCaptionModel(args, gpt_type=args.language_model, soft_prompt_first=True, k=5)
     mapper = TokenMapper if args.token_disc else EvidenceMapper if args.disc else RepairMapper if args.repair else LocalMapper
+    if args.relations:
+        mapper = RelationMapper
     model.mapping_network = mapper(model.mapping_network, bank)
     model.to(args.device)
     if args.split == "train":

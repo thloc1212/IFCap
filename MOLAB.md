@@ -1,5 +1,7 @@
 # Chạy IFCap trên Molab
 
+[Bộ đọc quan hệ](RELATIONS.md) dùng `bash tools/molab.sh all flickr30k relations-01 --relations`. Giữ bộ lọc token, thêm đối chứng bật/tắt nhánh quan hệ trên cùng checkpoint và lưu chênh lệch với token-01.
+
 [Phân biệt từng token retrieval](TOKEN.md) trên Flickr30k dùng `bash tools/molab.sh all flickr30k token-01 --token-disc`. Một giai đoạn, batch 384, 20 epoch. Nhãn được khai thác từ nhóm caption train. Validation có đối chứng bật và tắt bộ lọc tại checkpoint tốt nhất.
 
 [F-IDF và local attention](CONSENSUS.md) trên Flickr30k dùng `bash tools/molab.sh all flickr30k consensus-01 --consensus`. Một giai đoạn, batch 256, 20 epoch. Giữ query gốc và bổ sung bằng chứng từ các cụm từ trong 8 câu được chọn từ top 64.

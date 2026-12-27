@@ -45,6 +45,22 @@
         "SPICE": 16.9941
       }
     },
+    "token-01": {
+      "group": "local",
+      "label": "Token filter",
+      "notes": "Epoch 11 selected by validation, released retrieval, grouped text and NLI.",
+      "sha256": "b8bb629e750ddc8538b5841a74262b3c4004d422c8453ea48b2b410b32b704ef",
+      "scores_x100": {
+        "BLEU-1": 67.0426,
+        "BLEU-2": 49.1766,
+        "BLEU-3": 34.9955,
+        "BLEU-4": 24.6322,
+        "METEOR": 22.4801,
+        "ROUGE-L": 49.1911,
+        "CIDEr": 62.8928,
+        "SPICE": 15.9932
+      }
+    },
     "repair-02": {
       "group": "local",
       "label": "Repair at epoch 20",

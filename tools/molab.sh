@@ -35,7 +35,14 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" -c 'import torch, torchvision, clip, pandas, transformers; from transformers import AdamW; assert torch.cuda.is_available(); print(torch.__version__,transformers.__version__)'
     "$py" src/main.py --help >/dev/null
     "$py" src/validation.py --help >/dev/null
-    if [[ " $* " == *" --disc "* || " $* " == *" --token-disc "* ]]; then
+    if [[ " $* " == *" --relations "* ]]; then
+        "$py" -m pip install --disable-pip-version-check -c "$venv/gpu.txt" -r tools/requirements-molab.txt \
+            "spacy==3.8.21" \
+            "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl#sha256=1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
+        "$py" -c 'import spacy; spacy.load("en_core_web_sm",disable=["ner"])'
+        "$py" src/relation_index.py --help >/dev/null
+    fi
+    if [[ " $* " == *" --disc "* || " $* " == *" --token-disc "* || " $* " == *" --relations "* ]]; then
         "$py" src/evidence_mining.py --help >/dev/null
         "$py" src/token_mining.py --help >/dev/null
         "$py" src/consensus_run.py --help >/dev/null
@@ -59,6 +66,7 @@ elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     echo "Input reconstruction: bash tools/molab.sh all flickr30k repair-02 --repair"
     echo "Continue epochs 21-30: bash tools/molab.sh all flickr30k repair-02-ext10 --extend-repair"
     echo "Discriminator: bash tools/molab.sh all flickr30k disc-01 --disc"
+    echo "Relation reader: bash tools/molab.sh all flickr30k relations-01 --relations"
     echo "Token discriminator: bash tools/molab.sh all flickr30k token-01 --token-disc"
     echo "Local F_IDF attention: bash tools/molab.sh all flickr30k consensus-01 --consensus"
     echo "F_IDF semantic adapter: bash tools/molab.sh all flickr30k semantic-02 --semantic"

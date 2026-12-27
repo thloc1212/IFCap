@@ -99,6 +99,7 @@ def main():
     mode.add_argument("--repair", action="store_true", help="Recover query from masked retrieval evidence")
     mode.add_argument("--extend-repair", action="store_true", help="Continue repair-02 through epoch 30")
     mode.add_argument("--disc", action="store_true", help="Train the evidence discriminator")
+    mode.add_argument("--relations", action="store_true", help="Directed relation reader")
     mode.add_argument("--token-disc", action="store_true", help="Classify individual retrieval tokens")
     mode.add_argument("--semantic", action="store_true", help="Train shared semantic adapter")
     mode.add_argument("--binding", action="store_true", help="Train semantic binding memory")
@@ -121,6 +122,8 @@ def main():
         command.append("--extend-repair")
     if args.disc:
         command.append("--disc")
+    if args.relations:
+        command.append("--relations")
     if args.token_disc:
         command.append("--token-disc")
     if args.semantic:

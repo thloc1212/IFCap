@@ -320,6 +320,7 @@ class AllTests(unittest.TestCase):
         self.check_reattach("repair-02-ext10", "--extend-repair")
         self.check_reattach("disc-01", "--disc")
         self.check_reattach("token-01", "--token-disc")
+        self.check_reattach("relations-01", "--relations")
         self.check_reattach("semantic-02", "--semantic")
         self.check_reattach("binding-01", "--binding")
         self.check_reattach("srr-01", "--srr")
