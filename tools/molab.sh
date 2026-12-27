@@ -35,7 +35,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" -c 'import torch, torchvision, clip, pandas, transformers; from transformers import AdamW; assert torch.cuda.is_available(); print(torch.__version__,transformers.__version__)'
     "$py" src/main.py --help >/dev/null
     "$py" src/validation.py --help >/dev/null
-    if [[ " $* " == *" --consensus "* ]]; then
+    if [[ " $* " == *" --consensus "* || " $* " == *" --released-test "* ]]; then
         "$py" src/consensus_run.py --help >/dev/null
     elif [[ " $* " == *" --semantic "* ]]; then
         export PYTHONHASHSEED=30

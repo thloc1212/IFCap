@@ -1,6 +1,7 @@
 """Exercise unattended startup and live logs without a GPU or Drive."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -32,6 +33,50 @@ class AllTests(unittest.TestCase):
         with patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", "repro-01"]), \
                 patch.dict(os.environ), patch.object(molab, "revision", return_value="test"):
             molab.main()
+
+    def test_released_evaluation_restarts_only_scoring(self):
+        run = self.run_dir.with_name("eval-consensus-01")
+        src = run.with_name("consensus-01")
+        src.mkdir(parents=True)
+        weights = src / "best.pt"
+        weights.write_bytes(b"fixture")
+        sha = assets.digest(weights)
+        molab.write_json(src / "best.json", {"epoch": 19, "sha256": sha})
+        cli = ["molab.py", "auto", "flickr30k", run.name]
+        self.enterContext(patch.object(molab, "CONSENSUS_BEST", sha))
+        self.enterContext(patch.object(molab, "train", side_effect=AssertionError("No training")))
+        self.enterContext(patch.object(molab, "prepare"))
+        self.enterContext(patch.object(molab, "revision", return_value="eval-revision"))
+        self.enterContext(patch.object(molab.metadata, "version", return_value="fixture"))
+        self.enterContext(patch.object(molab.flickr_val, "check_predictions"))
+        self.enterContext(patch.dict(os.environ))
+
+        def simulate(script, flags, log):
+            self.assertEqual(script, "consensus_run.py")
+            self.assertIn("--released_base", flags)
+            self.assertEqual(flags[flags.index("--split")+1], "test")
+            self.assertEqual(Path(flags[flags.index("--checkpoint")+1]), weights)
+            self.assertEqual(Path(flags[flags.index("--out_dir")+1]), run)
+            molab.write_json(run / "flickr30k_generated_captions.json", [])
+
+        worker = self.enterContext(patch.object(molab, "execute", side_effect=simulate))
+        with patch.object(sys, "argv", cli), self.assertRaises(SystemExit):
+            molab.main()
+        self.enterContext(patch.object(sys, "argv", cli + ["--released-test"]))
+        with patch.object(molab.subprocess, "run", side_effect=RuntimeError("scoring interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "scoring interrupted"):
+                molab.main()
+        self.assertFalse((run / "COMPLETE.json").exists())
+        with patch.object(molab.subprocess, "run", side_effect=lambda cmd, **kw:
+                          molab.write_json(Path(cmd[-1]), {"scores_x100": {"CIDEr": 60}})) as score:
+            molab.main()
+            molab.main()
+            score.assert_called_once()
+        worker.assert_called_once()
+        report = json.loads((run / "comparison.json").read_bytes())
+        self.assertEqual(report["delta_cider"]["consensus_01_online"], 3.3061)
+        self.assertFalse(list(run.glob("*.pt")))
+        self.assertEqual(weights.read_bytes(), b"fixture")
 
     def test_srr_single_stage(self):
         self.run_dir = self.run_dir.with_name("srr-1stage-01")
@@ -265,6 +310,7 @@ class AllTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Molab uses Linux file locks")
     def test_viewer_can_reattach(self):
+        self.check_reattach("eval-consensus-01", "--released-test")
         self.check_reattach("consensus-01", "--consensus")
         self.check_reattach("semantic-02", "--semantic")
         self.check_reattach("binding-01", "--binding")

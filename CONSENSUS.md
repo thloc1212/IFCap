@@ -2,7 +2,19 @@
 
 Run `consensus-01` kiểm tra xem thông tin trong kho 145.000 caption train có bổ sung được chi tiết cho IFCap khi giữ nguyên vector truy vấn. Mỗi ảnh chỉ có một vector CLIP ViT-B/32. Local attention ở đây hoạt động trên từ trong từng câu. Chưa có tọa độ hoặc đặc trưng vùng ảnh.
 
-## Chạy
+## Đánh giá riêng với retrieval phát hành
+
+Để kiểm tra ảnh hưởng của nguồn truy hồi, dùng lệnh sau từ thư mục gốc của bản checkout Molab đã cập nhật. Chọn GPU và tự tải tệp env riêng lên trước.
+
+```bash
+bash tools/molab.sh all flickr30k eval-consensus-01 --released-test
+```
+
+Chế độ này chỉ đọc trọng số `consensus-01/best.pt` ở epoch 19, kiểm tra SHA-256 và chấm nhanh 1.000 ảnh test. Năm vector cho mapping lấy theo thứ tự câu trong `retrieved_sentences/caption_flickr30k_image_flickr30k_7.json`. Danh từ giữ thứ tự và số đếm từ 3 trở lên trong tệp tương ứng của `retrieved_entity`. Nhánh F-IDF vẫn tự lấy top 64 bằng ViT-B/32 và chọn 8 câu local. Thay đổi soft prompt có thể làm thay đổi trọng số attention trên các câu đó.
+
+Kết quả riêng trên Drive nằm ở `KLTNRUNS/ifcap/runs/flickr30k/eval-consensus-01/`. Mở `comparison.json` để đọc điểm và chênh lệch CIDEr với các mốc đã đo. Không chọn checkpoint bằng test. Không có bước train. Nếu dán lại sau khi ngắt phiên, lệnh dùng lại dự đoán đã sao lưu nếu có, hoặc chạy lại suy luận khi chưa đủ 1.000 ảnh. Khi đã hoàn tất, lệnh chỉ hiển thị lại kết quả sau bước thiết lập môi trường.
+
+## Chạy huấn luyện ban đầu
 
 Theo [hướng dẫn Molab](MOLAB.md), chọn GPU, tự upload env riêng vào `/marimo/` và dùng bản checkout đã ghim cho run này.
 

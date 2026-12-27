@@ -77,7 +77,10 @@ def unpack(archive):
             os.replace(tmp, dest)
 
 
-def prepare():
+def prepare(*, consensus_test=False):
+    # This evaluation reads precomputed features and a run-specific best.pt.
+    required = {k: v for k, v in HASHES.items() if not consensus_test or
+                k in ("annotations.zip", "evaluation.zip") or k.startswith("models/gpt2/")}
     remote = REMOTE + "/data/images/v1.0"
     available = set()
     if not LOCAL:
@@ -85,7 +88,7 @@ def prepare():
             raise SystemExit("Use IFCAP_MODELS only in local mode")
         rc("mkdir", remote)
         available = set(rc("lsf", remote, "-R", "--files-only").splitlines())
-    for name, expected in HASHES.items():
+    for name, expected in required.items():
         path = MODELS / name[7:] if name.startswith("models/") else CACHE / name
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.is_file() or digest(path) != expected:
@@ -99,6 +102,11 @@ def prepare():
                 raise SystemExit(f"SHA-256 mismatch for {name}. Stopping before extraction.")
             os.replace(tmp, path)
         print(f"SHA-256 OK  {name}", flush=True)
+    if consensus_test:
+        for name in ("annotations.zip", "evaluation.zip"):
+            unpack(CACHE / name)
+        print("Flickr30k features, GPT-2 and scorers ready:", DATA)
+        return
     missing = [n for n in HASHES if n not in available]
     if not LOCAL and (missing or "_READY.json" not in available):
         if missing:

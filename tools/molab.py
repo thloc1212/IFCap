@@ -24,6 +24,8 @@ CPUL_BASE = {"run": "repro-02", "epoch": 17,
 JOINT_EPOCHS = 10
 SRR_EPOCHS = EPOCHS["flickr30k"]
 RETENTION = "best-and-latest-v1"
+RELEASED_TEST = "eval-consensus-01"
+CONSENSUS_BEST = "9219b39b7cb2df25a7d616595cf7f0d2907bcf84b67ed37db393880bbed32329"
 # Fast test scores from repro-02/comparison.json, validation winner epoch 17.
 # Reporting only, so an independent run never needs the previous run directory.
 REPRO_02_TEST = {"BLEU-1": 66.943, "BLEU-2": 48.5025, "BLEU-3": 33.8823,
@@ -723,6 +725,64 @@ def evaluate(args, run):
     return json.loads(metrics.read_bytes())["scores_x100"]
 
 
+def released_test(run):
+    """Evaluate only. Never train, publish to the source run or alter its selection."""
+    source = RUNS / "flickr30k" / "consensus-01"
+    if run != source.with_name(RELEASED_TEST):
+        raise SystemExit("Unexpected output directory for the retrieval test")
+    run.mkdir(parents=True, exist_ok=True)
+    names = listing(run)
+    print("Results:", run if LOCAL else remote_dir(run), flush=True)
+    if "COMPLETE.json" in names:
+        print("Already evaluated. Saved comparison:")
+        print(fetch(run, "comparison.json").read_text(encoding="utf-8"))
+        return
+    sha = revision()
+    if names and ("config.json" not in names or json.loads(fetch(run, "config.json").read_bytes())["sha"] != sha):
+        raise SystemExit("Unexpected existing results. Use the original evaluation commit.")
+    best = read_best(source)
+    if best["epoch"] != 19 or best.get("sha256") != CONSENSUS_BEST:
+        raise SystemExit("Expected the validated consensus-01 epoch 19 checkpoint")
+    print("Evaluation only: consensus-01, epoch 19. Checking best.pt.", flush=True)
+    checkpoint = best_weights(source, best)
+    prepare(consensus_test=True)
+    flags = memory_flags("test", checkpoint, run) + ["--released_base"]
+    config = dict(sha=sha, dataset="flickr30k", source=source.name, epoch=19, sha256=CONSENSUS_BEST,
+                  flags=flags, retrieval="IFCap released top5 + entity counts >=3; B/32 local 8 from top64")
+    write_json(run / "config.json", config)
+    (run / "versions.txt").write_text(
+        "\n".join(f"{p}=={metadata.version(p)}" for p in ("torch", "transformers", "numpy", "tokenizers")),
+        encoding="utf-8")
+    push(run, "config.json", "versions.txt")
+    pred = run / "flickr30k_generated_captions.json"
+    recovered = pred.name in names
+    if recovered:
+        fetch(run, pred.name)
+        print("Recovered completed predictions. Resuming scoring.", flush=True)
+    else:
+        with (run / "eval.log").open("w", encoding="utf-8") as log:
+            execute("consensus_run.py", flags, log)
+    flickr_val.check_predictions(pred, "test")
+    if not recovered:
+        push(run, "eval.log", pred.name)
+    metrics = run / "metrics-fast.json"
+    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics)],
+                   cwd=DATA, check=True)
+    scores = json.loads(metrics.read_bytes())["scores_x100"]
+    # Frozen references from the previous test and the CPU retrieval crossover.
+    references = {"consensus_01_online": 56.6939, "ifcap_released_cpu": 64.4278,
+                  "repro_02": REPRO_02_TEST["CIDEr"], "author_predictions": 64.5238}
+    deltas = {k: round(scores["CIDEr"] - v, 4) for k, v in references.items()}
+    report = dict(source=source.name, best_epoch=19, test_images=1000, scores_x100=scores,
+                  reference_cider=references, delta_cider=deltas)
+    write_json(run / "comparison.json", report)
+    push(run, metrics.name, "comparison.json")
+    write_json(run / "COMPLETE.json", dict(sha=sha, source=source.name, epoch=19))
+    push(run, "COMPLETE.json")
+    print(f"Flickr30k test CIDEr {scores['CIDEr']:.4f}. Differences:", deltas, flush=True)
+    print("Verified results:", run if LOCAL else remote_dir(run))
+
+
 def main():
     os.environ.update(HF_HUB_OFFLINE="1", IFCAP_CLIP_DIR=str(MODELS))
     if len(sys.argv) == 3 and sys.argv[1] == "sync-epoch":
@@ -734,6 +794,7 @@ def main():
     parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
     parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--released-test", action="store_true", help="Evaluate consensus-01 with released prompts")
     mode.add_argument("--consensus", action="store_true", help="F_IDF local attention")
     mode.add_argument("--semantic", action="store_true", help="One-stage shared representation adapter")
     mode.add_argument("--binding", action="store_true", help="Single-stage semantic binding memory")
@@ -744,6 +805,13 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Generate a single caption without scoring")
     args = parser.parse_args()
     cmd, ds = args.command, args.dataset
+    if args.released_test:
+        if ((cmd, ds, args.run_id) != ("auto", "flickr30k", RELEASED_TEST)
+                or args.epoch is not None or args.debug or args.full):
+            parser.error("Use all flickr30k eval-consensus-01 --released-test")
+        return released_test(RUNS / ds / RELEASED_TEST)
+    if args.run_id == RELEASED_TEST and cmd not in ("status", "logs"):
+        parser.error("This evaluation ID requires --released-test")
     if args.consensus and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                            or not (args.run_id or "").startswith("consensus-")):
         parser.error("Use --consensus with a dedicated Flickr30k consensus-* run ID")

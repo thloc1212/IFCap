@@ -30,6 +30,32 @@ def hard_prompts(bank, near):
     return result
 
 
+RELEASE_FILE = "caption_flickr30k_image_flickr30k_7.json"
+
+
+def released_inputs(bank, image_ids, root=Path("annotations")):
+    """Map the official test retrieval to the unnormalized CLIP features used by IFCap."""
+    sentences = json.loads((root / "retrieved_sentences" / RELEASE_FILE).read_bytes())
+    counts = json.loads((root / "retrieved_entity" / RELEASE_FILE).read_bytes())
+    if set(image_ids) != sentences.keys() or counts.keys() != sentences.keys() or len(image_ids) != len(sentences):
+        raise ValueError("Release image IDs do not match Flickr30k test")
+    index = {text: i for i, text in enumerate(bank.texts)}
+    result = {}
+    for key in image_ids:
+        captions = sentences[key]
+        if len(captions) != 7 or any(s not in index for s in captions):
+            raise ValueError(f"Invalid IFCap retrieval for {key}")
+        # Preserve published order and counts, including repeated mentions.
+        result[key] = ([index[s] for s in captions[:5]], [w for n, w in counts[key] if n >= 3])
+    return result
+
+
+def swap_base(bank, memory, release, keys):
+    ids, prompts = zip(*(release[k] for k in keys))
+    ix = torch.tensor(ids, device=bank.features.device)
+    return memory._replace(base=bank.features[ix].float()), list(prompts)
+
+
 def train(args, bank, model, tok):
     device = bank.normal.device
     gpu = device.type == "cuda"
@@ -111,6 +137,11 @@ def evaluate(args, bank, model, tok):
     path = Path("annotations/flickr30k") / (args.split + "_captions_ViT-B32.pickle")
     with path.open("rb") as f:
         rows = pickle.load(f)
+    release = None
+    if args.released_base:
+        release = released_inputs(bank, [k for k, _, _ in rows])
+        print("IFCap released soft top 5 + hard counts >= 3. Online B/32 top 64 and local 8 unchanged.",
+              flush=True)
     if args.debug:
         rows = rows[:1]
     predictions = []
@@ -118,7 +149,10 @@ def evaluate(args, bank, model, tok):
         block = rows[start:start+args.bs]
         q = unit(torch.stack([v for _, v, _ in block]).to(args.device))
         memory = bank.evidence(q)
-        prompts = hard_prompts(bank, memory.near)
+        if release is None:
+            prompts = hard_prompts(bank, memory.near)
+        else:
+            memory, prompts = swap_base(bank, memory, release, [k for k, _, _ in block])
         inputs, lengths = encode(model, tok, q, memory, prompts, [[] for _ in block])
         generated = greedy(model, tok, inputs, lengths)
         if not mapper.disabled:
@@ -126,12 +160,14 @@ def evaluate(args, bank, model, tok):
         for i, (key, _, refs) in enumerate(block):
             row = dict(image_name=key, split=args.split, prediction=generated[i], captions=refs,
                        detected_objects=prompts[i])
+            if release is not None:
+                row["released_soft_rows"] = release[key][0]
             if not mapper.disabled:
                 local = memory.local[i].tolist()
                 row.update(consensus=bank.texts[local[0]], local_train_rows=local,
                            local_attention=masses[i], gate=gains[i])
             predictions.append(row)
-        if start == 0 or len(predictions) == len(rows):
+        if start == 0 or len(predictions) == len(rows) or (release and start % (4 * args.bs) == 0):
             print(f"Consensus {args.split} local={not mapper.disabled}: {len(predictions)}/{len(rows)}",
                   flush=True)
     out = Path(args.out_dir) / "flickr30k_generated_captions.json"
@@ -152,7 +188,10 @@ def main():
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--no_evidence", action="store_true")
+    parser.add_argument("--released_base", action="store_true", help="Use IFCap test retrieval for base prompts only")
     args = parser.parse_args()
+    if args.released_base and args.split != "test":
+        parser.error("--released_base is for Flickr30k test only")
     if args.no_evidence and args.split != "val":
         parser.error("Only validation may disable local attention")
     if args.split != "train" and not args.checkpoint:

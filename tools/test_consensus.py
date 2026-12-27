@@ -13,7 +13,7 @@ import assets
 import molab
 from ClipCap import MappingNetwork
 from consensus import build_index, CaptionBank, LocalMapper, pairwise_fidf, WindowAttention
-from consensus_run import hard_prompts
+from consensus_run import hard_prompts, released_inputs, swap_base, RELEASE_FILE
 from fidf import fidf, idf, tokenize
 
 
@@ -53,6 +53,26 @@ class ConsensusTests(unittest.TestCase):
                 self.assertEqual(memory.stats[0, i, j, 0].item(), support)
         self.assertEqual(hard_prompts(bank, memory.near), [["toy"]])
         self.assertEqual(bank.retrieve(query)[0, 0], 0)
+
+    def test_released_prompts_only(self):
+        bank = self.bank
+        ids = ["a", "b"]
+        caps = {k: bank.texts[i:i+7] for k, i in zip(ids, [24, 50])}
+        counts = {"a": [[4, "dog"], [3, "stick"], [2, "lake"]], "b": [[2, "ball"]]}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for folder, content in (("retrieved_entity", counts), ("retrieved_sentences", caps)):
+                (root / folder).mkdir()
+                (root / folder / RELEASE_FILE).write_text(json.dumps(content))
+            with self.assertRaises(ValueError):
+                released_inputs(bank, ["b"], root)
+            release = released_inputs(bank, ids, root)
+        mem = bank.evidence(bank.normal[:2])
+        new, hard = swap_base(bank, mem, release, ["b", "a"])
+        self.assertEqual(hard, [[], ["dog", "stick"]])
+        torch.testing.assert_close(new.base, torch.stack([bank.features[50:55], bank.features[24:29]]))
+        for field in ("near", "local", "sentences", "words", "stats"):
+            self.assertIs(getattr(mem, field), getattr(new, field))
 
     def test_window_radius_and_padding(self):
         window = WindowAttention(16, 4)
