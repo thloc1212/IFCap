@@ -16,6 +16,7 @@ from ClipCap import ClipCaptionModel
 from consensus import CaptionBank, LocalMapper, load_index, unit
 from repair import RepairBank, RepairMapper, RECONSTRUCTION, VERIFICATION
 from discriminator import EvidenceMapper, FilterBank, load_triples, WEIGHT as DISC_WEIGHT
+from token_filter import TokenBank, TokenMapper, load_targets, trace
 from load_annotations import load_stopwords, load_entities_text
 from reliance import clean_loss, encode
 from reliance_probe import greedy
@@ -115,7 +116,11 @@ def train(args, bank, model, tok):
     name = "Discriminator" if args.disc else "Repair" if args.repair else "Consensus"
     local = 12 if args.repair else 8
     bank_info = f"online top 64, local {local}, window +/-2"
-    if args.disc:
+    if args.token_disc:
+        name = "Token discriminator"
+        tables = load_targets(args.out_dir,bank)
+        bank_info = f"top 7 excluding siblings, {len(tables.matched)} matched token flips"
+    elif args.disc:
         tables = load_triples(args.out_dir,bank)
         bank_info = f"top 7 excluding siblings, conflict/neutral {len(tables[0])}/{len(tables[1])}"
     print(f"{name}: {len(ids)} captions, {bank_info}, "
@@ -143,7 +148,8 @@ def train(args, bank, model, tok):
                 recover, verify = mapper.auxiliary(memory, bank.sets[idx], bank.normal[idx])
             loss = ce_loss + RECONSTRUCTION * recover + VERIFICATION * verify
             if args.disc:
-                aux = mapper.auxiliary(bank,tables)
+                aux = (mapper.auxiliary(bank,tables,idx,memory) if args.token_disc
+                       else mapper.auxiliary(bank,tables))
                 loss = ce_loss + DISC_WEIGHT*aux
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
@@ -153,13 +159,19 @@ def train(args, bank, model, tok):
                 layers = ((mapper.scorer[0],mapper.scorer[-1],mapper.base.rt_linear) if args.disc else
                           (mapper.window.qkv, mapper.verify[-1], mapper.gate, mapper.restore[-1])
                           if args.repair else (mapper.window.qkv, mapper.stats, mapper.gate, mapper.cross.out_proj))
+                if args.token_disc:
+                    layers += (mapper.window,mapper.project)
                 for layer in layers:
                     grad = layer.weight.grad
                     if grad is None or not grad.norm().item() > 0 or not torch.isfinite(loss):
                         raise ValueError(f"Missing training signal in {layer}")
             opt.step()
             schedule.step()
-            if args.disc:
+            if args.token_disc:
+                count = memory.ids.ne(0).sum().clamp_min(1)
+                total += torch.stack((ce_loss.detach(),memory.signed.detach().abs().sum()/count,
+                                      memory.probs[...,1].detach().sum()/count,aux.detach(),loss.detach()))
+            elif args.disc:
                 total += torch.stack((ce_loss.detach(),memory.bias.detach().abs().mean(),
                                       memory.probs[:,:,1].detach().mean(),aux.detach(),loss.detach()))
             else:
@@ -170,6 +182,8 @@ def train(args, bank, model, tok):
                 detail = f"recover {rec:.5f} verify {ver:.5f}" if args.repair else f"attention on consensus {mass:.2%}"
                 detail = (f"disc {rec:.5f} abs_bias {gain:.4f} conflict {mass:.4f}" if args.disc
                           else f"gate {gain:.4f} {detail}")
+                if args.token_disc:
+                    detail = f"token_loss {rec:.5f} abs_weight {gain:.4f} mean_p_conflict {mass:.4f}"
                 print(f"{name} epoch {epoch}/{args.epochs} batch {step}/{batches} CE {ce:.5f} {detail}", flush=True)
             if args.smoke:
                 print("Smoke passed. Branch gradients verified. No self retrieval.", flush=True)
@@ -230,7 +244,11 @@ def evaluate(args, bank, model, tok):
                        detected_objects=prompts[i])
             if release is not None:
                 row["released_soft_rows"] = release[key][0][:5]
-            if args.disc:
+            if getattr(args,'token_disc',False):
+                row.update(trace(bank,memory,i,detail=args.split=='test' or start+i<16,
+                                 validation_refs=refs if args.split=='val' else None),
+                           filter_enabled=not mapper.disabled)
+            elif args.disc:
                 row.update(train_rows=near[i].tolist(),disc_probs=memory.probs[i].tolist(),
                            attention_bias=memory.bias[i].tolist(),filter_enabled=not mapper.disabled)
             elif not mapper.disabled and args.repair:
@@ -243,6 +261,8 @@ def evaluate(args, bank, model, tok):
             predictions.append(row)
         if start == 0 or len(predictions) == len(rows) or (release and start % (4 * args.bs) == 0):
             name = "Discriminator" if args.disc else "Repair" if args.repair else "Consensus"
+            if getattr(args,'token_disc',False):
+                name = "Token discriminator"
             print(f"{name} {args.split} local={not mapper.disabled}: {len(predictions)}/{len(rows)}",
                   flush=True)
     out = Path(args.out_dir) / "flickr30k_generated_captions.json"
@@ -267,8 +287,12 @@ def main():
     parser.add_argument("--no_evidence", action="store_true")
     parser.add_argument("--repair", action="store_true", help="Recover the query before IFCap mapping")
     parser.add_argument("--disc",action="store_true",help="Filter retrieved evidence using train-only triples")
+    parser.add_argument("--token-disc",action="store_true",help="Classify each retrieved word occurrence")
     parser.add_argument("--released_base", action="store_true", help="Use IFCap test retrieval for base prompts only")
     args = parser.parse_args()
+    if args.token_disc and args.disc:
+        parser.error("Choose one evidence classifier")
+    args.disc = args.disc or args.token_disc
     if args.disc and (args.repair or args.cosine_from_epoch is not None or
                       (args.split=="test" and not args.released_base)):
         parser.error("The discriminator is a standalone run and needs released retrieval on test")
@@ -287,13 +311,14 @@ def main():
     Path(args.out_dir).mkdir(exist_ok=True, parents=True)
     cache = Path(os.environ["IFCAP_HOME"]) / "cache"
     data = load_index(cache, readout=not (args.repair or args.disc))
-    bank = (FilterBank if args.disc else RepairBank if args.repair else CaptionBank)(data, args.device)
+    bank_cls = TokenBank if args.token_disc else FilterBank if args.disc else RepairBank if args.repair else CaptionBank
+    bank = bank_cls(data, args.device)
     del data
     print(f"Training bank {bank.sha[:12]}, {len(bank.texts)} captions, "
           f"{len(bank.idf)-1} word types", flush=True)
     tok = AutoTokenizer.from_pretrained(args.language_model)
     model = ClipCaptionModel(args, gpt_type=args.language_model, soft_prompt_first=True, k=5)
-    mapper = EvidenceMapper if args.disc else RepairMapper if args.repair else LocalMapper
+    mapper = TokenMapper if args.token_disc else EvidenceMapper if args.disc else RepairMapper if args.repair else LocalMapper
     model.mapping_network = mapper(model.mapping_network, bank)
     model.to(args.device)
     if args.split == "train":

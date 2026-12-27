@@ -115,6 +115,9 @@ class ConsensusTests(unittest.TestCase):
     def test_disc_molab_interrupted_resume_and_single_test(self):
         self.check_run("disc")
 
+    def test_token_disc_reuses_labels_on_resume_and_tests_once(self):
+        self.check_run("token-disc")
+
     def check_run(self, mode):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -133,22 +136,31 @@ class ConsensusTests(unittest.TestCase):
 
             def simulate(script, flags, log=None):
                 if script == "evidence_mining.py":
-                    self.assertEqual(mode, "disc")
+                    self.assertIn(mode, ("disc","token-disc"))
                     mined.append(True)
                     path = run / "triples.npz"
                     path.write_bytes(b"offline")
                     molab.write_json(run/"triples.json",dict(sha256=molab.digest(path), counts={}))
                     return
+                if script == "token_mining.py":
+                    self.assertEqual(mode,"token-disc")
+                    mined.append(True)
+                    path = run/"token_labels.npz"
+                    path.write_bytes(b"offline token supervision")
+                    molab.write_json(run/"token_labels.json",dict(sha256=molab.digest(path), counts={}))
+                    return
                 self.assertEqual(script, "consensus_run.py")
                 split = flags[flags.index("--split")+1]
                 self.assertEqual("--repair" in flags, mode == "repair")
                 self.assertEqual("--disc" in flags, mode == "disc")
+                self.assertEqual("--token-disc" in flags, mode == "token-disc")
                 self.assertEqual("--released_base" in flags, mode != "consensus" and split == "test")
                 off = "--no_evidence" in flags
                 calls.append((split, off))
                 if split == "train":
                     self.assertEqual(flags[flags.index("--bs")+1], "256" if mode == "consensus" else "384")
-                    self.assertEqual(flags[flags.index("--warmup_steps")+1], {"consensus":"1041","repair":"694","disc":"69"}[mode])
+                    self.assertEqual(flags[flags.index("--warmup_steps")+1],
+                                     {"consensus":"1041","repair":"694","disc":"69","token-disc":"69"}[mode])
                     if "--smoke" in flags:
                         return
                     e = 1 + int("--resume_state" in flags)
@@ -170,6 +182,8 @@ class ConsensusTests(unittest.TestCase):
                 molab.write_json(out / "flickr30k_generated_captions.json",
                                  [dict(prediction="a toy", consensus="a retrieved toy", gate=.1,
                                        local_attention=[.2], query_cosine=.98,
+                                       token_counts=[3,1,2],mixed_retrievals=1,
+                                       validation_mentions=[[2,3],[0,0],[1,2]],
                                        attention_bias=[0.]*5,disc_probs=[[.1,.1,.8]]*7)])
 
             def score(cmd, **kwargs):
@@ -193,9 +207,14 @@ class ConsensusTests(unittest.TestCase):
             self.assertEqual(calls.count(("test", False)), 1)
             result = json.loads((run / "comparison.json").read_bytes())
             self.assertEqual(result["best_epoch"], 1)
-            if mode == "disc":
+            if mode in ("disc","token-disc"):
                 self.assertEqual(result["validation_discriminator"]["delta_cider"],11)
-                self.assertEqual(len(mined),1)
+                self.assertEqual(len(mined),2 if mode=="token-disc" else 1)
+                if mode=="token-disc":
+                    history = json.loads((run/"best.json").read_bytes())["history"]
+                    refs = history[0]["token_discriminator"]["reference_mentions"]
+                    self.assertEqual(refs["support"]["rate"],.66667)
+                    self.assertIsNone(refs["conflict"]["rate"])
                 self.assertIn("delta_vs_repair_02", result["test"]["1"])
             elif mode == "repair":
                 self.assertEqual(result["validation_repair"]["delta_cider"], 11)

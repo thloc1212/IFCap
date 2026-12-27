@@ -69,6 +69,10 @@ def is_disc(run):
     return path.is_file() and "discriminator" in json.loads(path.read_bytes())
 
 
+def disc_flag(run):
+    return "--token-disc" if run.name.startswith("token-") else "--disc"
+
+
 def memory_flags(split="train", checkpoint=None, out=None, *, train_batch=BATCH_SIZE["flickr30k"],
                  epochs=None, lr="2e-5"):
     flags = ["--device", DEVICE, "--language_model", str(MODELS / "gpt2"), "--split", split]
@@ -344,9 +348,34 @@ def ensure_triples(run, names, output):
         return
     if verified_epochs(names):
         raise SystemExit("Cannot replace the discriminator supervision of an existing checkpoint")
-    execute("evidence_mining.py", ["--device", DEVICE, "--out_dir", str(run)], output)
+    source = run.with_name("disc-01")
+    if disc_flag(run) == "--token-disc" and {"triples.json","triples.npz"} <= listing(source):
+        # Only precomputed text candidates, never weights, scores or generated captions.
+        sha = "51fcea8b222d97106493c44c09d53eaa51aaa437583a7de8c2367f0a6345f37c"
+        meta = json.loads(fetch(source,"triples.json").read_bytes())
+        if meta["sha256"] != sha:
+            raise SystemExit("Unexpected source of training pairs in disc-01")
+        (run/"triples.npz").write_bytes(fetch(source,"triples.npz",sha).read_bytes())
+        write_json(run/"triples.json",meta)
+        print("Reusing verified text candidates from disc-01", flush=True)
+    else:
+        execute("evidence_mining.py", ["--device", DEVICE, "--out_dir", str(run)], output)
     push(run, "triples.npz")
     push(run, "triples.json")
+
+
+def ensure_tokens(run, names, output):
+    if "token_labels.json" in names:
+        meta = json.loads(fetch(run,"token_labels.json").read_bytes())
+        fetch(run,"token_labels.npz",meta["sha256"])
+        print("Restored verified token labels",meta["counts"],flush=True)
+        return
+    if verified_epochs(names):
+        raise SystemExit("Cannot regenerate token supervision mid-training")
+    print("Localizing single-token contradictions in train captions",flush=True)
+    execute("token_mining.py",["--device",DEVICE,"--out_dir",str(run)],output)
+    push(run,"token_labels.npz")
+    push(run,"token_labels.json")
 
 
 def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, semantic=False,
@@ -374,13 +403,18 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
     extension = repair and run.name == REPAIR_EXTENSION
     if disc:
         script = "consensus_run.py"
-        flags = memory_flags(train_batch=384) + ["--disc", "--warmup_steps", str(flickr_warmup(384))]
+        flags = memory_flags(train_batch=384) + [disc_flag(run), "--warmup_steps", str(flickr_warmup(384))]
         schedule = f"warmup={flickr_warmup(384)} steps, linear"
         config["discriminator"] = dict(stages=1, seed=30, gpt="pretrained", mapping="random",
             variance=.016, base_k=5, hard_k=7, train_mask=.4, branch_lr=1e-4,
             triplets_per_type=64, auxiliary=.1, training="grouped train texts + frozen NLI pseudo-labels",
             labels=["same_scene", "conflict", "unknown"], optimizer="AdamW", scheduler="linear")
-        print("Fresh training. Discriminator, IFCap mapping and GPT-2 in one stage.", flush=True)
+        if disc_flag(run) == "--token-disc":
+            config["discriminator"].update(labels=["support","conflict","unknown"],unit="word occurrence",
+                window=5, gain=.25, veto=.60, training="online group support + matched NLI repairs")
+            print("Single-stage token discriminator, IFCap mapping and GPT-2.", flush=True)
+        else:
+            print("Fresh training. Discriminator, IFCap mapping and GPT-2 in one stage.", flush=True)
     elif repair:
         if extension:
             epochs = REPAIR_PARENT["epoch"] + REPAIR_PARENT["extra_epochs"]
@@ -514,6 +548,8 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
                 ensure_fidf(run, names, output)
             if disc:
                 ensure_triples(run, names, output)
+                if disc_flag(run) == "--token-disc":
+                    ensure_tokens(run,names,output)
             smoke_args = extra if extension else ["--out_dir", str(run)]
             execute(script, [*flags, *smoke_args, "--smoke"], output)
             print("Smoke batch passed. Starting training.", flush=True)
@@ -611,7 +647,7 @@ def validate_flickr(run, checkpoint):
     if repair:
         flags.append("--repair")
     if disc:
-        flags.append("--disc")
+        flags.append(disc_flag(run))
     semantic = is_semantic(run)
     if semantic:
         flags.append("--semantic")
@@ -639,7 +675,19 @@ def validate_flickr(run, checkpoint):
                  "mean_query_cosine": sum(row["query_cosine"] for row in rows)/len(rows)}
         history[-1]["repair"] = stats
         print("Validation query repair:", stats, flush=True)
-    if disc:
+    if disc and disc_flag(run) == "--token-disc":
+        rows = json.loads(pred.read_bytes())
+        stats = dict(zip(("support","conflict","unknown"),
+                         map(sum,zip(*(row["token_counts"] for row in rows)))))
+        stats["mixed_retrievals"] = sum(row["mixed_retrievals"] for row in rows)
+        by_class = {}
+        for c,label in enumerate(("support","conflict","unknown")):
+            hits,count = map(sum,zip(*(row["validation_mentions"][c] for row in rows)))
+            by_class[label] = dict(hits=hits,n=count,rate=round(hits/count,5) if count else None)
+        stats["reference_mentions"] = by_class
+        history[-1]["token_discriminator"] = stats
+        print("Validation token decisions:",stats,flush=True)
+    elif disc:
         rows = json.loads(pred.read_bytes())
         stats = {"mean_abs_bias": sum(abs(x) for row in rows for x in row["attention_bias"])/(5*len(rows)),
                  "conflict_over_80": sum(p[1]>.8 for row in rows for p in row["disc_probs"])}
@@ -697,7 +745,7 @@ def consensus_control(run, best):
     out.mkdir(parents=True, exist_ok=True)
     flags = memory_flags("val", best_weights(run, best), out) + ["--no_evidence"]
     if is_disc(run):
-        flags.append("--disc")
+        flags.append(disc_flag(run))
     if is_repair(run):
         flags.append("--repair")
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
@@ -876,7 +924,7 @@ def evaluate(args, run):
         if repair:
             flags.extend(["--repair", "--released_base"])
         if disc:
-            flags.extend(["--disc", "--released_base"])
+            flags.extend([disc_flag(run), "--released_base"])
         if args.run_id and is_semantic(run):
             flags.append("--semantic")
         if args.debug:
@@ -973,6 +1021,7 @@ def main():
     mode.add_argument("--repair", action="store_true", help="Single-stage query reconstruction")
     mode.add_argument("--extend-repair", action="store_true", help="Continue repair-02 for 10 more epochs")
     mode.add_argument("--disc", action="store_true", help="Train grouped-text evidence discriminator")
+    mode.add_argument("--token-disc", action="store_true", help="Discriminate individual retrieval tokens")
     mode.add_argument("--semantic", action="store_true", help="One-stage shared representation adapter")
     mode.add_argument("--binding", action="store_true", help="Single-stage semantic binding memory")
     mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
@@ -987,6 +1036,12 @@ def main():
         parser.error("Use --disc with a dedicated Flickr30k disc-* run ID")
     if cmd in ("auto", "run", "resume") and (args.run_id or "").startswith("disc-") and not args.disc:
         parser.error("A disc-* run requires --disc")
+    if args.token_disc and (cmd not in ("auto","run","resume") or ds!="flickr30k"
+                            or not (args.run_id or "").startswith("token-")):
+        parser.error("Use --token-disc with a dedicated Flickr30k token-* run ID")
+    if cmd in ("auto","run","resume") and (args.run_id or "").startswith("token-") and not args.token_disc:
+        parser.error("A token-* run requires --token-disc")
+    args.disc = args.disc or args.token_disc
     if args.released_test:
         if ((cmd, ds, args.run_id) != ("auto", "flickr30k", RELEASED_TEST)
                 or args.epoch is not None or args.debug or args.full):
