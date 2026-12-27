@@ -12,4 +12,5 @@ nltk>=3.9,<4
 transformers==4.45.2
 huggingface-hub>=0.26,<1
 jdk4py==11.0.13.1
+JPype1==1.6.0
 ipdb==0.13.13

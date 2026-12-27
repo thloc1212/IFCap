@@ -1,7 +1,10 @@
 """Score IFCap-format JSON with the toolkit from the pinned evaluation archive."""
 import json
+import math
+import subprocess
 from pathlib import Path
 import sys
+import tempfile
 
 from assets import DATA
 
@@ -10,6 +13,27 @@ from pycocoevalcap.tokenizer.ptbtokenizer import PTBTokenizer
 from pycocoevalcap.bleu.bleu import Bleu
 from pycocoevalcap.cider.cider import Cider
 from pycocoevalcap.rouge.rouge import Rouge
+
+
+def spice_score(gt, hyp):
+    """Run the archive's SPICE 1.0 without its Nashorn JSON pretty-printer.
+
+    jdk4py ships a JRE without Nashorn or javac. Read the same native scores
+    directly, without a shared LMDB cache or a separately compiled helper.
+    """
+    # The Java parser retains its input handle. Let the worker exit before
+    # deleting the temporary directory, including on Windows.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "captions.json"
+        path.write_text(json.dumps([{"image_id": k, "test": hyp[k][0], "refs": gt[k]}
+                                    for k in sorted(gt)]), encoding="utf-8")
+        output = Path(tmp) / "scores.json"
+        subprocess.run([sys.executable, str(Path(__file__).with_name("spice_json.py")),
+                        str(path), str(output)], check=True)
+        rows = json.loads(output.read_bytes())
+    if len(rows) != len(gt) or {r["image_id"] for r in rows} != set(gt):
+        raise ValueError("SPICE returned incomplete image IDs")
+    return math.fsum(r["scores"]["All"]["f"] for r in rows) / len(rows)
 
 
 def tokenize(strings):
@@ -32,9 +56,12 @@ def score(path, full):
     scores["CIDEr"] = Cider().compute_score(gt, hyp)[0]
     if full:
         from pycocoevalcap.meteor.meteor import Meteor
-        from pycocoevalcap.spice.spice import Spice
+        print(f"Test: computing METEOR 1.5 on {len(rows)} images", flush=True)
         scores["METEOR"] = Meteor().compute_score(gt, hyp)[0]
-        scores["SPICE"] = Spice().compute_score(gt, hyp)[0]
+        print(f"METEOR {100*scores['METEOR']:.4f}. Computing SPICE 1.0 on CPU.", flush=True)
+        scores["SPICE"] = spice_score(gt, hyp)
+    if not all(math.isfinite(v) for v in scores.values()):
+        raise ValueError("Non-finite caption metric")
     return {"source": path.name, "images": len(rows),
             "scores_x100": {key: round(float(value) * 100, 4) for key, value in scores.items()}}
 
@@ -42,5 +69,8 @@ def score(path, full):
 if __name__ == "__main__":
     results = score(Path(sys.argv[1]), "--full" in sys.argv)
     payload = json.dumps(results, indent=2, allow_nan=False)
-    Path(sys.argv[2]).write_text(payload + "\n", encoding="utf-8")
+    target = Path(sys.argv[2])
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(payload + "\n", encoding="utf-8")
+    tmp.replace(target)
     print(payload)

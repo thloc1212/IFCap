@@ -125,14 +125,14 @@ class RelianceTests(unittest.TestCase):
                 self.assertEqual(flags[flags.index("--student")+1], str(run/"best.pt"))
                 molab.write_json(run/"validation-stress.json", {"srr":{"hard":{"metrics":{"images":3}}}})
             with patch.object(molab, "execute", side_effect=probe), \
-                    patch.object(molab, "evaluate", side_effect=[{"CIDEr":64}, {"CIDEr":62}]) as ev:
+                    patch.object(molab, "evaluate", return_value={"CIDEr":62}) as ev:
                 molab.write_json(run/"best.json", {"epoch":2,"history":[1,2]})
                 with self.assertRaises(SystemExit):
                     molab.compare_flickr(run)
                 ev.assert_not_called()
                 molab.write_json(run/"best.json", {"epoch":2,"history":list(range(molab.SRR_EPOCHS))})
                 molab.compare_flickr(run)
-                self.assertEqual(ev.call_count, 2)
+                self.assertEqual(ev.call_count, 1)
                 self.assertEqual(ev.call_args.args[0].epoch, 2)
                 report = json.loads((run/"comparison.json").read_bytes())
                 self.assertEqual(report["delta_vs_repro_02"]["CIDEr"], -1)

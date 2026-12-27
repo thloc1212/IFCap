@@ -10,7 +10,9 @@ Run `consensus-01` kiểm tra xem thông tin trong kho 145.000 caption train có
 bash tools/molab.sh all flickr30k eval-consensus-01 --released-test
 ```
 
-Chế độ này chỉ đọc trọng số `consensus-01/best.pt` ở epoch 19, kiểm tra SHA-256 và chấm nhanh 1.000 ảnh test. Năm vector cho mapping lấy theo thứ tự câu trong `retrieved_sentences/caption_flickr30k_image_flickr30k_7.json`. Danh từ giữ thứ tự và số đếm từ 3 trở lên trong tệp tương ứng của `retrieved_entity`. Nhánh F-IDF vẫn tự lấy top 64 bằng ViT-B/32 và chọn 8 câu local. Thay đổi soft prompt có thể làm thay đổi trọng số attention trên các câu đó.
+Chế độ này chỉ đọc trọng số `consensus-01/best.pt` ở epoch 19, kiểm tra SHA-256 và chấm đủ 8 chỉ số trên 1.000 ảnh test. Năm vector cho mapping lấy theo thứ tự câu trong `retrieved_sentences/caption_flickr30k_image_flickr30k_7.json`. Danh từ giữ thứ tự và số đếm từ 3 trở lên trong tệp tương ứng của `retrieved_entity`. Nhánh F-IDF vẫn tự lấy top 64 bằng ViT-B/32 và chọn 8 câu local. Thay đổi soft prompt có thể làm thay đổi trọng số attention trên các câu đó.
+
+Run đã hoàn tất bằng code cũ vẫn giữ nguyên các file cũ. Điểm đầy đủ chấm lại từ caption đã lưu nằm trong [bảng mốc Flickr30k](benchmarks/flickr30k.json), dòng `eval-consensus-01`. Xem [cách đọc bảng so sánh cho run mới](MOLAB.md).
 
 Kết quả riêng trên Drive nằm ở `KLTNRUNS/ifcap/runs/flickr30k/eval-consensus-01/`. Mở `comparison.json` để đọc điểm và chênh lệch CIDEr với các mốc đã đo. Không chọn checkpoint bằng test. Không có bước train. Nếu dán lại sau khi ngắt phiên, lệnh dùng lại dự đoán đã sao lưu nếu có, hoặc chạy lại suy luận khi chưa đủ 1.000 ảnh. Khi đã hoàn tất, lệnh chỉ hiển thị lại kết quả sau bước thiết lập môi trường.
 

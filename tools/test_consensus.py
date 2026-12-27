@@ -150,6 +150,9 @@ class ConsensusTests(unittest.TestCase):
                                        local_attention=[.2])])
 
             def score(cmd, **kwargs):
+                if cmd[-1] == "--full":
+                    return molab.write_json(Path(cmd[-2]), {"images": 1000,
+                        "scores_x100": dict.fromkeys(molab.benchmarks.METRICS, 51)})
                 target = Path(cmd[-1])
                 value = 62 if target.parent.name == "epoch-001" else 51
                 if target.name == "consensus-metrics-fast.json":
@@ -169,5 +172,8 @@ class ConsensusTests(unittest.TestCase):
             self.assertEqual(result["best_epoch"], 1)
             self.assertEqual(result["validation_local_attention"]["delta_cider"], 11)
             self.assertEqual(result["validation_local_attention"]["delta_vs_retrieval_cider"], 7)
+            self.assertEqual(len(result["test"]["1"]["scores_x100"]), 8)
+            self.assertEqual(result["test"]["1"]["delta_vs_consensus"]["CIDEr"], -14.1037)
+            self.assertTrue((run/"eval/epoch-001/flickr30k/benchmark.json").exists())
             self.assertEqual(sorted(p.name for p in run.glob("*.pt")), ["best.pt", "epoch-002.pt"])
             self.assertTrue((run / "COMPLETE.json").is_file())

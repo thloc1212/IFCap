@@ -114,6 +114,9 @@ class BindingTests(unittest.TestCase):
                                      [dict(image_name="a", prediction="x" if swapped else "y",
                                            swapped_edges=2 if swapped else 0)])
             def score(cmd, **kwargs):
+                if cmd[-1] == "--full":
+                    return molab.write_json(Path(cmd[-2]), {"images": 1000,
+                        "scores_x100": dict.fromkeys(molab.benchmarks.METRICS, 50)})
                 dst = Path(cmd[-1])
                 val = 60 if dst.parent.name=="epoch-001" else 50
                 molab.write_json(dst, {"scores_x100":{"CIDEr":val}})

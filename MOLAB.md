@@ -56,7 +56,7 @@ Khối trên đã chạy toàn bộ thí nghiệm. Bảng dưới đây dành ch
 | Chỉ chuẩn bị môi trường và dữ liệu | `bash tools/molab.sh setup flickr30k` |
 | Kiểm tra best và các epoch đã xác minh | `bash tools/molab.sh status flickr30k repro-03` |
 | Chỉ xem log, không tạo job | `bash tools/molab.sh tail flickr30k repro-03` |
-| Chấm thêm METEOR và SPICE cho best | `bash tools/molab.sh eval flickr30k repro-03 --full` |
+| Sinh lại caption và chấm đủ 8 chỉ số cho best | `bash tools/molab.sh eval flickr30k repro-03` |
 | Chấm epoch cuối sau khi train xong | `bash tools/molab.sh eval flickr30k repro-03 --epoch 20` |
 
 Lịch Flickr30k mới dùng batch 256 trong 20 epoch, 566 batch mỗi epoch và 11.320 bước. Warmup giảm từ 5.000 xuống 1.041 bước để giữ tỷ lệ 9,2% của lịch gốc. Đây là cấu hình thử nghiệm tăng tốc. Dùng ID mới vì checkpoint cũ có lịch train khác. Sau từng epoch, launcher chấm 1.014 ảnh validation và chọn CIDEr cao nhất. Nếu điểm bằng nhau, giữ epoch sớm hơn. Không dừng sớm. Resume tiếp tục từ checkpoint đầy đủ mới nhất đã xác minh, kể cả khi epoch tốt nhất trước đó có điểm cao hơn.
@@ -67,7 +67,8 @@ Sau khi chốt best, launcher chấm test cho best. Với IFCap gốc, launcher 
 
 - `best.pt` chứa trọng số tốt nhất để inference và đánh giá. `best.json` ghi epoch, CIDEr validation, lịch sử điểm và SHA-256 của `best.pt` cho run mới.
 - `validation/epoch-NNN/` chứa caption và điểm validation. `eval/epoch-NNN/flickr30k/` chứa kết quả test.
-- `comparison.json` so sánh BLEU, ROUGE-L và CIDEr với caption tác giả đã chấm lại trên cùng bộ đo. CIDEr tham chiếu là 64,5238 trên thang ×100.
+- `comparison.json` ghi kết quả test theo epoch, chênh lệch với paper IFCap, caption tác giả, `repro-02` và `eval-consensus-01`. Mốc nào không công bố một chỉ số thì không tính chênh lệch cho chỉ số đó.
+- Trong thư mục test, `metrics.json` có đủ 8 chỉ số. `metrics-fast.json` giữ 6 chỉ số cho các script cũ. `benchmark.csv` và `benchmark.json` lưu cả điểm tham chiếu lẫn chênh lệch của run hiện tại. Có thể mở CSV bằng Excel.
 - Run mới dùng `retention=best-and-latest-v1`. Chỉ giữ một checkpoint đầy đủ `epoch-NNN.pt` để resume, cùng `best.pt` để đánh giá. Script xóa vĩnh viễn các checkpoint đầy đủ cũ trong chính run đó sau khi xác minh bản mới, hoàn tất validation và đối chiếu checksum trên Drive. Vẫn giữ file JSON và checksum nhỏ của từng epoch. Các epoch đã dọn không còn dùng để resume. Với SRR, hai file trọng số chiếm khoảng 2,74 GB, cần thêm khoảng 2,06 GB tạm thời khi sao lưu.
 
 ## Các lệnh khác trong thư mục src của SHA đã chọn
@@ -93,7 +94,11 @@ NoCaps chỉ dùng để đánh giá. Với run ID và không có `--epoch`, l�
 | Flickr30k test, 1.000 ảnh | 20 epoch | flickr-indomain-0014.pt | 64,5238 |
 | NoCaps val overall, 4.500 ảnh | Dùng model COCO | coco-indomain-005.pt | 74,0292 |
 
-`score` dùng caption và tham chiếu trong file kết quả của tác giả. `eval` sinh caption mới. Mặc định chấm BLEU-1 đến BLEU-4, ROUGE-L và CIDEr theo thang ×100. Thêm `--full` để chạy thêm METEOR và SPICE bằng Java. Khi dùng checkpoint gốc, kết quả nằm ở `/marimo/ifcap/baseline/`, còn điểm chấm lại nằm ở `/marimo/ifcap/scores/`.
+`score` chấm caption tác giả. `eval` sinh caption mới. Test cuối run và hai lệnh này đều chấm BLEU-1 đến BLEU-4, METEOR 1.5, ROUGE-L, CIDEr và SPICE 1.0, thang ×100. Cờ `--full` vẫn dùng được. Riêng validation và các phép kiểm tra trên validation giữ 6 chỉ số nhanh. Java chấm METEOR và SPICE trên CPU nên GPU có thể rảnh sau bước sinh caption. Thiếu điểm hoặc lỗi chấm sẽ dừng trước khi đánh dấu hoàn tất. Run đã hoàn tất vẫn giữ nguyên.
+
+Khi dùng checkpoint gốc, kết quả nằm ở `/marimo/ifcap/baseline/`, còn điểm chấm lại nằm ở `/marimo/ifcap/scores/`. Bảng so sánh tự động chỉ áp dụng cho Flickr30k test 1.000 ảnh. Xem [các mốc và nguồn](benchmarks/flickr30k.json). Cột Delta bằng điểm hiện tại trừ điểm tham chiếu. Số âm nghĩa là thấp hơn. Điểm paper thường chỉ có một chữ số thập phân. Các mốc dùng ViT-L/14, ảnh tổng hợp hoặc học lại trên chính benchmark được ghi riêng, để trống cột Delta. Các bài cùng ViT-B/32 vẫn có thể dùng bộ truy hồi và decoder khác.
+
+Khi đánh giá đóng góp của module, giữ nguyên checkpoint khởi tạo, lịch học, seed, nguồn truy hồi, kiểu giải mã và quy tắc chọn best cho hai nhánh bật và tắt module. `repro-02` là đối chứng huấn luyện lại. `eval-consensus-01` dùng trọng số epoch 19 của `consensus-01` với retrieval gốc cho hai prompt cơ sở. Đổi nguồn retrieval cũng có thể làm điểm thay đổi. Dùng validation để thiết kế và chọn mô hình, rồi mới chấm test cho cấu hình đã chốt.
 
 ## Khôi phục thí nghiệm
 

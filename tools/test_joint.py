@@ -139,11 +139,11 @@ class JointTests(unittest.TestCase):
             self.assertIn("--joint", flags)
             self.assertNotIn("--cpul_head", flags)
             self.assertEqual(flags[flags.index("--weight_path")+1], "student")
-            with patch.object(molab, "evaluate", side_effect=[{"CIDEr": 64}, {"CIDEr": 61}]) as ev:
+            with patch.object(molab, "evaluate", return_value={"CIDEr": 61}) as ev:
                 molab.compare_flickr(run)
-                self.assertEqual(ev.call_count, 2)
+                self.assertEqual(ev.call_count, 1)
                 self.assertEqual(ev.call_args.args[0].epoch, 3)
-                self.assertFalse(ev.call_args.args[0].full)
+                self.assertTrue(ev.call_args.args[0].full)
             report = json.loads((run/"comparison.json").read_bytes())
             self.assertEqual(report["delta_vs_repro_02"]["CIDEr"], -2)
             self.assertNotIn("delta_vs_cpul_01", report)

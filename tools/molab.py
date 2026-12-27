@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from assets import DATA, HOME, LOCAL, MODELS, REMOTE, ROOT, digest, prepare, publish, rc
+import benchmarks
 import flickr_val
 
 EPOCHS = {"coco": 5, "flickr30k": 20}
@@ -26,10 +27,6 @@ SRR_EPOCHS = EPOCHS["flickr30k"]
 RETENTION = "best-and-latest-v1"
 RELEASED_TEST = "eval-consensus-01"
 CONSENSUS_BEST = "9219b39b7cb2df25a7d616595cf7f0d2907bcf84b67ed37db393880bbed32329"
-# Fast test scores from repro-02/comparison.json, validation winner epoch 17.
-# Reporting only, so an independent run never needs the previous run directory.
-REPRO_02_TEST = {"BLEU-1": 66.943, "BLEU-2": 48.5025, "BLEU-3": 33.8823,
-                 "BLEU-4": 23.0624, "ROUGE-L": 48.5905, "CIDEr": 63.0}
 
 
 def is_semantic(run):
@@ -412,7 +409,7 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
         compare_flickr(run)
     elif automatic and ds == "coco":
         evaluate(argparse.Namespace(command="eval", dataset=ds, run_id=run.name,
-                                    epoch=EPOCHS[ds], full=False, debug=False), run)
+                                    epoch=EPOCHS[ds], full=True, debug=False), run)
     push(run, "train.log")
     write_json(run / "COMPLETE.json", {"epoch": epochs, "sha": config["sha"]})
     push(run, "COMPLETE.json")
@@ -610,10 +607,14 @@ def compare_flickr(run):
         expected = SRR_EPOCHS
     if len(best["history"]) != expected:
         raise SystemExit("Incomplete validation history. Refusing test evaluation.")
-    reference = evaluate(argparse.Namespace(command="score", dataset="flickr30k",
-                                            run_id=None, full=False, debug=False), run)
+    # The immutable release and validation-selected reproduction were rescored
+    # once with the same toolkit. Never load a checkpoint to compare numbers.
+    registry = benchmarks.references()
+    reference = registry["methods"]["IFCap-author"]["scores_x100"]
+    baseline = registry["methods"]["repro-02"]["scores_x100"]
     report = {"selected_by": "validation CIDEr", "best_epoch": best["epoch"],
-              "author_test_x100": reference, "test": {}}
+              "author_test_x100": reference, "repro_02_test_x100": baseline,
+              "benchmark_date": registry["checked"], "test": {}}
     binding = is_binding(run)
     semantic = is_semantic(run)
     consensus = is_consensus(run)
@@ -623,22 +624,17 @@ def compare_flickr(run):
     epochs = [best["epoch"]] if adapted else [best["epoch"], expected]
     for epoch in dict.fromkeys(epochs):
         args = argparse.Namespace(command="eval", dataset="flickr30k", run_id=run.name,
-                                  epoch=epoch, full=False, debug=False)
+                                  epoch=epoch, full=True, debug=False)
         actual = evaluate(args, run)
-        delta = {k: round(v - reference[k], 4) for k, v in actual.items()}
-        report["test"][str(epoch)] = {"scores_x100": actual, "delta_vs_author": delta}
-        if binding or is_srr(run) or semantic or consensus:
-            scores = REPRO_02_TEST
-        elif adapted:
-            base = RUNS / "flickr30k" / CPUL_BASE["run"]
-            baseline = json.loads(fetch(base, "comparison.json").read_bytes())
-            if baseline["best_epoch"] != CPUL_BASE["epoch"]:
-                raise ValueError("Baseline epoch changed")
-            scores = baseline["test"][str(CPUL_BASE["epoch"])]["scores_x100"]
-        if adapted:
-            report["repro_02_test_x100"] = scores
-            report["delta_vs_repro_02"] = {k: round(v - scores[k], 4) for k, v in actual.items()}
-            print("Difference vs repro-02:", report["delta_vs_repro_02"])
+        comparison = benchmarks.compare(actual)["methods"]
+        delta = comparison["IFCap-author"]["delta_x100"]
+        entry = {"scores_x100": actual, "delta_vs_author": delta,
+                 "delta_vs_repro_02": comparison["repro-02"]["delta_x100"],
+                 "delta_vs_paper": comparison["IFCap paper"]["delta_x100"],
+                 "delta_vs_consensus": comparison["eval-consensus-01"]["delta_x100"]}
+        report["test"][str(epoch)] = entry
+        if epoch == best["epoch"]:
+            report["delta_vs_repro_02"] = entry["delta_vs_repro_02"]
         print(f"Epoch {epoch}: test CIDEr {actual['CIDEr']:.4f}, difference {delta['CIDEr']:+.4f}")
     if semantic:
         report["best_validation_representation"] = best["representation"]
@@ -661,6 +657,27 @@ def compare_flickr(run):
     print("Test comparison:", run / "comparison.json")
 
 
+def score_test(ds, pred, out, *, backup):
+    """Test always uses all metrics. Validation and its controls stay fast."""
+    metrics = out / "metrics.json"
+    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics),
+                    "--full"], cwd=DATA, check=True)
+    result = json.loads(metrics.read_bytes())
+    scores = benchmarks.checked_scores(result, ds)
+    # Keep the earlier six-score file for existing analysis scripts.
+    fast = dict(result, scores_x100={k: scores[k] for k in benchmarks.FAST})
+    write_json(out / "metrics-fast.json", fast)
+    files = [metrics.name, "metrics-fast.json"]
+    if ds == "flickr30k":
+        label = out.relative_to(RUNS).as_posix() if backup else pred.name
+        benchmarks.report(out, scores, label)
+        files.extend(["benchmark.json", "benchmark.csv"])
+    if backup:
+        push(out, *files)
+    print("Full test metrics:", metrics, flush=True)
+    return scores
+
+
 def evaluate(args, run):
     ds = args.dataset
     weight, prefix = RELEASE[ds]
@@ -668,6 +685,8 @@ def evaluate(args, run):
     if args.command == "score":
         pred, = (DATA / "inference_result").rglob(prefix + "_generated_captions.json")
         out = HOME / "scores" / ds
+        if ds == "flickr30k":
+            flickr_val.check_predictions(pred, "test")
     else:
         if args.run_id:
             epoch = args.epoch
@@ -716,13 +735,7 @@ def evaluate(args, run):
             if cpul:
                 push(out, "selection.json")
     out.mkdir(parents=True, exist_ok=True)
-    metrics = out / ("metrics.json" if args.full else "metrics-fast.json")
-    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics),
-                    *(["--full"] if args.full else [])], cwd=DATA, check=True)
-    if args.run_id:
-        push(out, metrics.name)
-    print("Metrics:", metrics)
-    return json.loads(metrics.read_bytes())["scores_x100"]
+    return score_test(ds, pred, out, backup=bool(args.run_id))
 
 
 def released_test(run):
@@ -765,18 +778,20 @@ def released_test(run):
     flickr_val.check_predictions(pred, "test")
     if not recovered:
         push(run, "eval.log", pred.name)
-    metrics = run / "metrics-fast.json"
-    subprocess.run([sys.executable, str(ROOT / "tools/score.py"), str(pred), str(metrics)],
-                   cwd=DATA, check=True)
-    scores = json.loads(metrics.read_bytes())["scores_x100"]
+    scores = score_test("flickr30k", pred, run, backup=True)
+    benchmarks_data = benchmarks.references()
+    registry = benchmarks_data["methods"]
+    controls = benchmarks_data["retrieval_controls"]
     # Frozen references from the previous test and the CPU retrieval crossover.
-    references = {"consensus_01_online": 56.6939, "ifcap_released_cpu": 64.4278,
-                  "repro_02": REPRO_02_TEST["CIDEr"], "author_predictions": 64.5238}
+    references = {"consensus_01_online": controls["consensus_01_epoch_19"]["online_b32"],
+                  "ifcap_released_cpu": controls["ifcap_author_checkpoint_cpu"]["released"],
+                  "repro_02": registry["repro-02"]["scores_x100"]["CIDEr"],
+                  "author_predictions": registry["IFCap-author"]["scores_x100"]["CIDEr"]}
     deltas = {k: round(scores["CIDEr"] - v, 4) for k, v in references.items()}
     report = dict(source=source.name, best_epoch=19, test_images=1000, scores_x100=scores,
                   reference_cider=references, delta_cider=deltas)
     write_json(run / "comparison.json", report)
-    push(run, metrics.name, "comparison.json")
+    push(run, "comparison.json")
     write_json(run / "COMPLETE.json", dict(sha=sha, source=source.name, epoch=19))
     push(run, "COMPLETE.json")
     print(f"Flickr30k test CIDEr {scores['CIDEr']:.4f}. Differences:", deltas, flush=True)
@@ -792,7 +807,7 @@ def main():
     parser.add_argument("command", choices=["setup", "auto", "run", "resume", "status", "logs", "eval", "score"])
     parser.add_argument("dataset", choices=RELEASE)
     parser.add_argument("run_id", nargs="?", help="Required for training, status and logs. Omit for author weights.")
-    parser.add_argument("--full", action="store_true", help="Include METEOR and SPICE")
+    parser.add_argument("--full", action="store_true", help="Compatibility flag. Test always includes METEOR and SPICE.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--released-test", action="store_true", help="Evaluate consensus-01 with released prompts")
     mode.add_argument("--consensus", action="store_true", help="F_IDF local attention")

@@ -169,11 +169,11 @@ class CPULTests(unittest.TestCase):
                 self.assertNotIn("--entity_filtering", flags)
                 self.assertIn("--cpul_head", flags)
                 self.assertIn(str(base / "best.pt"), flags)
-            with patch.object(molab, "evaluate", side_effect=[{"CIDEr": 64.5}, {"CIDEr": 62}]) as ev:
+            with patch.object(molab, "evaluate", return_value={"CIDEr": 62}) as ev:
                 molab.compare_flickr(run)
-                self.assertEqual(ev.call_count, 2)
+                self.assertEqual(ev.call_count, 1)
                 self.assertEqual(ev.call_args.args[0].epoch, 2)
-                self.assertFalse(ev.call_args.args[0].full)
+                self.assertTrue(ev.call_args.args[0].full)
                 report = json.loads((run / "comparison.json").read_bytes())
                 self.assertEqual(report["delta_vs_repro_02"]["CIDEr"], -1)
 

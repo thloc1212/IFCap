@@ -67,14 +67,18 @@ class AllTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "scoring interrupted"):
                 molab.main()
         self.assertFalse((run / "COMPLETE.json").exists())
-        with patch.object(molab.subprocess, "run", side_effect=lambda cmd, **kw:
-                          molab.write_json(Path(cmd[-1]), {"scores_x100": {"CIDEr": 60}})) as score:
+        def full_score(cmd, **kw):
+            self.assertEqual(cmd[-1], "--full")
+            molab.write_json(Path(cmd[-2]), {"images": 1000, "scores_x100": dict.fromkeys(molab.benchmarks.METRICS, 60)})
+        with patch.object(molab.subprocess, "run", side_effect=full_score) as score:
             molab.main()
             molab.main()
             score.assert_called_once()
         worker.assert_called_once()
         report = json.loads((run / "comparison.json").read_bytes())
         self.assertEqual(report["delta_cider"]["consensus_01_online"], 3.3061)
+        self.assertEqual(len(report["scores_x100"]), 8)
+        self.assertTrue((run / "benchmark.csv").is_file())
         self.assertFalse(list(run.glob("*.pt")))
         self.assertEqual(weights.read_bytes(), b"fixture")
 

@@ -206,6 +206,9 @@ class SemanticTests(unittest.TestCase):
                 molab.write_json(dest/"flickr30k_generated_captions.json", [{"prediction": "A dog."}])
 
             def score(cmd, **kwargs):
+                if cmd[-1] == "--full":
+                    return molab.write_json(Path(cmd[-2]), {"images": 1000,
+                        "scores_x100": dict.fromkeys(molab.benchmarks.METRICS, 50)})
                 path = Path(cmd[-1])
                 molab.write_json(path, {"scores_x100": {"CIDEr": 61 if path.parent.name == "epoch-001" else 50}})
 

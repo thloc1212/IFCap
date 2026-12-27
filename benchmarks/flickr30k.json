@@ -1,0 +1,210 @@
+{
+  "dataset": "flickr30k",
+  "split": "Karpathy in-domain test",
+  "images": 1000,
+  "reference_sha256": "60a72783012b85e84f0712a3f6afe8f5d40c9c1724a2538bf9458f55034e59ad",
+  "checked": "2026-12-27",
+  "scope": "Selected published results and frozen local scores. Group names describe the captioner encoder and resource setting. Retrieval, decoders and compute can differ. Missing metrics are unreported.",
+  "retrieval_controls": {
+    "description": "Historical Flickr30k test diagnostics. For each checkpoint, only the source for base soft and hard prompts changes across columns. Consensus local retrieval stays online B/32. Differences between rows include changes in training and weights.",
+    "metric": "CIDEr x100",
+    "ifcap_author_checkpoint_cpu": {"online_b32": 53.7099, "released": 64.4278},
+    "consensus_01_epoch_19": {"online_b32": 56.6939, "released": 65.1037},
+    "sources": ["split-audit/test-scores.json", "eval-consensus-01/paired-report.json"]
+  },
+  "methods": {
+    "repro-02": {
+      "group": "local",
+      "label": "Reproduction",
+      "notes": "Validation winner, epoch 17, released retrieval.",
+      "sha256": "869974714cfac61227c57175b0b820f27937f35bd2b62df6bbe31a953b7baa92",
+      "scores_x100": {
+        "BLEU-1": 66.943,
+        "BLEU-2": 48.5025,
+        "BLEU-3": 33.8823,
+        "BLEU-4": 23.0624,
+        "METEOR": 22.9092,
+        "ROUGE-L": 48.5905,
+        "CIDEr": 63,
+        "SPICE": 16.9851
+      }
+    },
+    "IFCap-author": {
+      "group": "local",
+      "label": "Released captions",
+      "notes": "IFCap release, flickr-indomain-0014, rescored on 1,000 test IDs.",
+      "sha256": "5c6e54d8889867b5f86ce02ab04351c764d0130f1b2d43714425917182138453",
+      "scores_x100": {
+        "BLEU-1": 67.0153,
+        "BLEU-2": 48.4625,
+        "BLEU-3": 33.9185,
+        "BLEU-4": 23.2685,
+        "METEOR": 22.9099,
+        "ROUGE-L": 48.7977,
+        "CIDEr": 64.5238,
+        "SPICE": 16.9941
+      }
+    },
+    "eval-consensus-01": {
+      "group": "local",
+      "label": "Previous module",
+      "notes": "Consensus epoch 19, released base retrieval, B/32 local selection.",
+      "sha256": "64700f98c1f802b3f6dde8501620ca052c4b1b636205e835464e361661b6058b",
+      "scores_x100": {
+        "BLEU-1": 68.1614,
+        "BLEU-2": 49.7059,
+        "BLEU-3": 34.9212,
+        "BLEU-4": 24.0471,
+        "METEOR": 22.8178,
+        "ROUGE-L": 49.0757,
+        "CIDEr": 65.1037,
+        "SPICE": 16.7819
+      }
+    },
+    "IFCap paper": {
+      "group": "text B/32",
+      "source": "https://aclanthology.org/2024.emnlp-main.1153.pdf#page=6",
+      "notes": "EMNLP 2024, Table 1. ViT-B/32 captioner, GPT-2 Base. Released retrieval is not equivalent to online B/32 retrieval.",
+      "scores_x100": {
+        "BLEU-4": 23.5,
+        "METEOR": 23,
+        "CIDEr": 64.4,
+        "SPICE": 17
+      }
+    },
+    "DFCap": {
+      "group": "text B/32",
+      "source": "https://www.researchgate.net/publication/403466205_DFCap_Zero-Shot_Image_Captioning_With_Dynamic_Fusion_Module",
+      "notes": "IEEE Access 2026, abstract. Dynamic fusion, GPT-2 Base.",
+      "scores_x100": {
+        "BLEU-4": 23.2,
+        "METEOR": 22.1,
+        "CIDEr": 57.3,
+        "SPICE": 15.5
+      }
+    },
+    "Diffusion Bridge": {
+      "group": "text B/32",
+      "source": "https://arxiv.org/pdf/2608.00994#page=5",
+      "notes": "CVPR 2025, as reported in ReCap Table 1. No inference-time retrieval.",
+      "scores_x100": {
+        "BLEU-4": 21.4,
+        "METEOR": 21.1,
+        "CIDEr": 53,
+        "SPICE": 14.5
+      }
+    },
+    "MERCap": {
+      "group": "text B/32",
+      "source": "https://arxiv.org/pdf/2608.00994#page=5",
+      "notes": "AAAI 2025, as reported in ReCap Table 1.",
+      "scores_x100": {
+        "BLEU-4": 23.2,
+        "METEOR": 22.3,
+        "CIDEr": 57.2,
+        "SPICE": 15.9
+      }
+    },
+    "MeaCap InvLM": {
+      "group": "text B/32",
+      "source": "https://aclanthology.org/2024.emnlp-main.1153.pdf#page=6",
+      "notes": "CVPR 2024, as reported in IFCap Table 1.",
+      "scores_x100": {
+        "BLEU-4": 22.3,
+        "METEOR": 22.3,
+        "CIDEr": 59.4,
+        "SPICE": 15.6
+      }
+    },
+    "ViECap": {
+      "group": "text B/32",
+      "source": "https://aclanthology.org/2024.emnlp-main.1153.pdf#page=6",
+      "notes": "ICCV 2023, as reported in IFCap Table 1.",
+      "scores_x100": {
+        "BLEU-4": 21.4,
+        "METEOR": 20.1,
+        "CIDEr": 47.9,
+        "SPICE": 13.6
+      }
+    },
+    "DeCap": {
+      "group": "text B/32",
+      "source": "https://aclanthology.org/2024.emnlp-main.1153.pdf#page=6",
+      "notes": "ICLR 2023, as reported in IFCap Table 1. Transformer decoder.",
+      "scores_x100": {
+        "BLEU-4": 21.2,
+        "METEOR": 21.8,
+        "CIDEr": 56.7,
+        "SPICE": 15.2
+      }
+    },
+    "TIPCap S4": {
+      "group": "text L/14",
+      "source": "https://arxiv.org/html/2403.19193v1",
+      "notes": "2024, Table II. Text only, larger ViT-L/14 encoder.",
+      "scores_x100": {
+        "BLEU-1": 69.6,
+        "BLEU-4": 26.1,
+        "METEOR": 23,
+        "ROUGE-L": 49.3,
+        "CIDEr": 65.7,
+        "SPICE": 17
+      }
+    },
+    "Adjudicated Captioning": {
+      "group": "transductive",
+      "source": "https://arxiv.org/pdf/2607.28986#page=13",
+      "notes": "2026, Table VI. Rerankers refit on the benchmark beam dump. Additional frozen scorers.",
+      "scores_x100": {
+        "CIDEr": 72.5,
+        "SPICE": 18
+      }
+    },
+    "ReCap + retrieval": {
+      "group": "synthetic B/32",
+      "source": "https://arxiv.org/pdf/2608.00994#page=5",
+      "notes": "2026, Table 1. Repaired synthetic supervision.",
+      "scores_x100": {
+        "BLEU-4": 24.1,
+        "METEOR": 23.1,
+        "CIDEr": 65.2,
+        "SPICE": 17.4
+      }
+    },
+    "ROSCap": {
+      "group": "synthetic B/32",
+      "source": "https://aclanthology.org/2025.findings-emnlp.754.pdf#page=6",
+      "notes": "Findings EMNLP 2025. Retrieval with synthetic images.",
+      "scores_x100": {
+        "BLEU-4": 23.4,
+        "METEOR": 23.1,
+        "CIDEr": 65.6,
+        "SPICE": 17.6
+      }
+    },
+    "PCM-Net + SynC B/32": {
+      "group": "synthetic B/32",
+      "source": "https://arxiv.org/pdf/2507.18616#page=5",
+      "notes": "2025, Table 1. Synthetic images with ViT-B/32.",
+      "scores_x100": {
+        "BLEU-4": 28.2,
+        "METEOR": 23.4,
+        "ROUGE-L": 50.5,
+        "CIDEr": 65.8,
+        "SPICE": 17.1
+      }
+    },
+    "PCM-Net + SynC L/14": {
+      "group": "synthetic L/14",
+      "source": "https://arxiv.org/pdf/2507.18616#page=5",
+      "notes": "2025, Table 1. Synthetic images with ViT-L/14.",
+      "scores_x100": {
+        "BLEU-4": 29.6,
+        "METEOR": 24.8,
+        "ROUGE-L": 52.5,
+        "CIDEr": 75.6,
+        "SPICE": 18.5
+      }
+    }
+  }
+}
