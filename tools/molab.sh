@@ -35,7 +35,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     "$py" -c 'import torch, torchvision, clip, pandas, transformers; from transformers import AdamW; assert torch.cuda.is_available(); print(torch.__version__,transformers.__version__)'
     "$py" src/main.py --help >/dev/null
     "$py" src/validation.py --help >/dev/null
-    if [[ " $* " == *" --consensus "* || " $* " == *" --released-test "* ]]; then
+    if [[ " $* " == *" --consensus "* || " $* " == *" --released-test "* || " $* " == *" --repair "* ]]; then
         "$py" src/consensus_run.py --help >/dev/null
     elif [[ " $* " == *" --semantic "* ]]; then
         export PYTHONHASHSEED=30
@@ -52,6 +52,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     fi
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     echo "Background run + tail: bash tools/molab.sh all flickr30k repro-03"
+    echo "Input reconstruction: bash tools/molab.sh all flickr30k repair-01 --repair"
     echo "Local F_IDF attention: bash tools/molab.sh all flickr30k consensus-01 --consensus"
     echo "F_IDF semantic adapter: bash tools/molab.sh all flickr30k semantic-02 --semantic"
     echo "Semantic binding: bash tools/molab.sh all flickr30k binding-01 --binding"

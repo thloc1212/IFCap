@@ -44,6 +44,11 @@ def is_consensus(run):
     return path.is_file() and "consensus" in json.loads(path.read_bytes())
 
 
+def is_repair(run):
+    path = run / "config.json"
+    return path.is_file() and "repair" in json.loads(path.read_bytes())
+
+
 def memory_flags(split="train", checkpoint=None, out=None):
     flags = ["--device", DEVICE, "--language_model", str(MODELS / "gpt2"), "--split", split]
     if split == "train":
@@ -277,7 +282,7 @@ def ensure_fidf(run, names, output):
 
 
 def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, semantic=False,
-          consensus=False):
+          consensus=False, repair=False):
     automatic = resume is None
     names = listing(run)
     print("Results:", run if LOCAL else remote_dir(run), flush=True)
@@ -291,14 +296,27 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
         if names and not resume:
             raise SystemExit("Incomplete run metadata. Check the run directory before reusing this ID.")
         print("Resuming" if resume else "New run", run.name, flush=True)
-        if binding or consensus:
+        if binding or consensus or repair:
             prepare()  # Lookup is online, no legacy top-7 JSON needed.
         else:
             setup_data(ds)
     epochs = JOINT_EPOCHS if joint else EPOCHS[ds]
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "retention": RETENTION}
     extra = ["--out_dir", str(run)]
-    if consensus:
+    if repair:
+        flags = memory_flags() + ["--repair", "--warmup_steps", str(WARMUP[ds])]
+        script = "consensus_run.py"
+        schedule = f"warmup={WARMUP[ds]} steps, linear"
+        config["repair"] = dict(stages=1, seed=30, gpt="pretrained", mapping="random",
+                                variance=.016, base_k=5, hard_k=7, hard_threshold=3,
+                                train_mask=.4, neighbors=64, local_captions=12,
+                                type_mask=.20, window_radius=2, width=128, heads=4,
+                                branch_lr=1e-4, recovery_weight=.10, verification_weight=.05,
+                                max_gain=.5, optimizer="AdamW", scheduler="linear",
+                                loss="CE + clean centered CLIP cosine loss + IDF word BCE")
+        print("Single-stage repair: train from GPT-2, online validation, released base on test.",
+              flush=True)
+    elif consensus:
         flags = memory_flags() + ["--warmup_steps", str(WARMUP[ds])]
         script = "consensus_run.py"
         schedule = f"warmup={WARMUP[ds]} steps, linear"
@@ -355,7 +373,10 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
                                   "optimizer": "AdamW", "scheduler": "linear", "seed": 30}
             print("Single-stage semantic adapter. IFCap retrieval, unchanged Gaussian noise.", flush=True)
     config["flags"] = flags
-    if binding or consensus:
+    if repair:
+        config.update(selection="max validation CIDEr x100",
+                      retrieval="B/32 train-only bank, IFCap released soft and hard base at test")
+    elif binding or consensus:
         config.update(selection="max validation CIDEr x100", retrieval="online train-only")
     elif ds == "flickr30k":
         if not all((DATA / "annotations" / folder / flickr_val.NAME).is_file()
@@ -489,13 +510,16 @@ def validate_flickr(run, checkpoint):
     out.mkdir(parents=True, exist_ok=True)
     binding = is_binding(run)
     consensus = is_consensus(run)
-    flags = memory_flags("val", checkpoint, out) if binding or consensus else validation_flags(
+    repair = is_repair(run)
+    flags = memory_flags("val", checkpoint, out) if binding or consensus or repair else validation_flags(
         "flickr30k", checkpoint, out, validation=True, cpul=is_cpul(run), joint=is_joint(run))
+    if repair:
+        flags.append("--repair")
     semantic = is_semantic(run)
     if semantic:
         flags.append("--semantic")
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
-    execute("consensus_run.py" if consensus else "binding_run.py" if binding else "validation.py", flags)
+    execute("consensus_run.py" if consensus or repair else "binding_run.py" if binding else "validation.py", flags)
     pred = out / "flickr30k_generated_captions.json"
     flickr_val.check_predictions(pred, "val")
     metrics = out / "metrics-fast.json"
@@ -512,7 +536,13 @@ def validate_flickr(run, checkpoint):
                  "consensus_mass": sum(row["local_attention"][0] for row in rows)/len(rows)}
         history[-1]["local_attention"] = stats
         print("Validation local attention:", stats, flush=True)
-    if semantic or binding or consensus or is_srr(run):
+    if repair:
+        rows = json.loads(pred.read_bytes())
+        stats = {"mean_gate": sum(row["gate"] for row in rows)/len(rows),
+                 "mean_query_cosine": sum(row["query_cosine"] for row in rows)/len(rows)}
+        history[-1]["repair"] = stats
+        print("Validation query repair:", stats, flush=True)
+    if semantic or binding or consensus or repair or is_srr(run):
         stats = repetition_stats(json.loads(pred.read_bytes()))
         history[-1]["repetition"] = stats
         print(f"Validation repetition: repeat5={stats['repeat5']}/{stats['images']} "
@@ -570,6 +600,8 @@ def consensus_control(run, best):
     out = run / "validation-no-evidence"
     out.mkdir(parents=True, exist_ok=True)
     flags = memory_flags("val", best_weights(run, best), out) + ["--no_evidence"]
+    if is_repair(run):
+        flags.append("--repair")
     write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
     execute("consensus_run.py", flags)
     pred = out / "flickr30k_generated_captions.json"
@@ -579,6 +611,11 @@ def consensus_control(run, best):
                    cwd=DATA, check=True)
     scores = json.loads(metrics.read_bytes())["scores_x100"]
     push(out, "eval-config.json", pred.name, metrics.name)
+    if is_repair(run):
+        result = {"epoch": best["epoch"], "with_repair": best["scores_x100"],
+                  "without_repair": scores, "delta_cider": round(best["val_cider"] - scores["CIDEr"], 4)}
+        print("Best validation checkpoint, query repair on/off:", result, flush=True)
+        return result
     # Score the retrieved sentence itself using the exact same bank and ranking as this run.
     source = run / "validation" / f"epoch-{best['epoch']:03d}"
     rows = json.loads(fetch(source, pred.name).read_bytes())
@@ -618,7 +655,10 @@ def compare_flickr(run):
     binding = is_binding(run)
     semantic = is_semantic(run)
     consensus = is_consensus(run)
-    adapted = is_cpul(run) or joint or is_srr(run) or binding or semantic or consensus
+    repair = is_repair(run)
+    adapted = is_cpul(run) or joint or is_srr(run) or binding or semantic or consensus or repair
+    if repair:
+        report["validation_repair"] = consensus_control(run, best)
     if consensus:
         report["validation_local_attention"] = consensus_control(run, best)
     epochs = [best["epoch"]] if adapted else [best["epoch"], expected]
@@ -716,14 +756,17 @@ def evaluate(args, run):
             threshold = row["selection"]["threshold"]
         binding = bool(args.run_id and is_binding(run))
         consensus = bool(args.run_id and is_consensus(run))
-        flags = memory_flags("test", checkpoint, out) if binding or consensus else validation_flags(
+        repair = bool(args.run_id and is_repair(run))
+        flags = memory_flags("test", checkpoint, out) if binding or consensus or repair else validation_flags(
             ds, checkpoint, out, cpul=cpul, threshold=threshold, joint=bool(args.run_id and is_joint(run)))
+        if repair:
+            flags.extend(["--repair", "--released_base"])
         if args.run_id and is_semantic(run):
             flags.append("--semantic")
         if args.debug:
             flags.append("--debug")
         write_json(out / "eval-config.json", {"sha": revision(), "flags": flags})
-        execute("consensus_run.py" if consensus else "binding_run.py" if binding else "validation.py", flags)
+        execute("consensus_run.py" if consensus or repair else "binding_run.py" if binding else "validation.py", flags)
         pred = out / (("overall" if ds == "nocaps" else ds) + "_generated_captions.json")
         if args.debug:
             print("One-image prediction:", pred)
@@ -811,6 +854,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--released-test", action="store_true", help="Evaluate consensus-01 with released prompts")
     mode.add_argument("--consensus", action="store_true", help="F_IDF local attention")
+    mode.add_argument("--repair", action="store_true", help="Single-stage query reconstruction")
     mode.add_argument("--semantic", action="store_true", help="One-stage shared representation adapter")
     mode.add_argument("--binding", action="store_true", help="Single-stage semantic binding memory")
     mode.add_argument("--cpul", action="store_true", help="Train CPUL on frozen repro-02")
@@ -827,6 +871,11 @@ def main():
         return released_test(RUNS / ds / RELEASED_TEST)
     if args.run_id == RELEASED_TEST and cmd not in ("status", "logs"):
         parser.error("This evaluation ID requires --released-test")
+    if args.repair and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
+                        or not (args.run_id or "").startswith("repair-")):
+        parser.error("Use --repair with a dedicated Flickr30k repair-* run ID")
+    if cmd in ("auto", "run", "resume") and (args.run_id or "").startswith("repair-") and not args.repair:
+        parser.error("A repair-* run requires --repair")
     if args.consensus and (cmd not in ("auto", "run", "resume") or ds != "flickr30k"
                            or not (args.run_id or "").startswith("consensus-")):
         parser.error("Use --consensus with a dedicated Flickr30k consensus-* run ID")
@@ -863,7 +912,7 @@ def main():
     run = RUNS / ("coco" if ds == "nocaps" else ds) / (args.run_id or "release")
     if cmd == "auto":
         train(ds, run, resume=None, cpul=args.cpul, joint=args.joint, srr=args.srr,
-              binding=args.binding, semantic=args.semantic, consensus=args.consensus)
+              binding=args.binding, semantic=args.semantic, consensus=args.consensus, repair=args.repair)
     elif cmd == "status":
         names = listing(run)
         print("Completed:", "COMPLETE.json" in names, "Verified epochs:", verified_epochs(names))
@@ -881,7 +930,7 @@ def main():
         evaluate(args, run)
     else:
         train(ds, run, cmd == "resume", cpul=args.cpul, joint=args.joint, srr=args.srr,
-              binding=args.binding, semantic=args.semantic, consensus=args.consensus)
+              binding=args.binding, semantic=args.semantic, consensus=args.consensus, repair=args.repair)
 
 
 if __name__ == "__main__":

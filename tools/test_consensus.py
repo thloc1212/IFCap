@@ -107,16 +107,22 @@ class ConsensusTests(unittest.TestCase):
         torch.testing.assert_close(q, bank.normal[:3])
 
     def test_molab_interrupted_resume_and_single_test(self):
+        self.check_run("consensus")
+
+    def test_repair_molab_interrupted_resume_and_single_test(self):
+        self.check_run("repair")
+
+    def check_run(self, mode):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            run = root / "flickr30k/consensus-01"
+            run = root / "flickr30k" / (mode+"-01")
             self.enterContext(patch.multiple(molab, RUNS=root, DATA=root, HOME=root, LOCAL=True))
             self.enterContext(patch.object(assets, "LOCAL", True))
             self.enterContext(patch.object(molab, "prepare"))
             self.enterContext(patch.object(molab, "revision", return_value="offline"))
             self.enterContext(patch.dict(molab.EPOCHS, flickr30k=2))
             self.enterContext(patch.object(molab.flickr_val, "check_predictions"))
-            self.enterContext(patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", run.name, "--consensus"]))
+            self.enterContext(patch.object(sys, "argv", ["molab.py", "auto", "flickr30k", run.name, "--"+mode]))
             (root / "inference_result").mkdir()
             (root / "inference_result/FLICKR-indomain_generated_captions.json").write_text("[]")
             calls = []
@@ -124,6 +130,8 @@ class ConsensusTests(unittest.TestCase):
             def simulate(script, flags, log=None):
                 self.assertEqual(script, "consensus_run.py")
                 split = flags[flags.index("--split")+1]
+                self.assertEqual("--repair" in flags, mode == "repair")
+                self.assertEqual("--released_base" in flags, mode == "repair" and split == "test")
                 off = "--no_evidence" in flags
                 calls.append((split, off))
                 if split == "train":
@@ -147,7 +155,7 @@ class ConsensusTests(unittest.TestCase):
                 out = Path(flags[flags.index("--out_dir")+1])
                 molab.write_json(out / "flickr30k_generated_captions.json",
                                  [dict(prediction="a toy", consensus="a retrieved toy", gate=.1,
-                                       local_attention=[.2])])
+                                       local_attention=[.2], query_cosine=.98)])
 
             def score(cmd, **kwargs):
                 if cmd[-1] == "--full":
@@ -170,8 +178,15 @@ class ConsensusTests(unittest.TestCase):
             self.assertEqual(calls.count(("test", False)), 1)
             result = json.loads((run / "comparison.json").read_bytes())
             self.assertEqual(result["best_epoch"], 1)
-            self.assertEqual(result["validation_local_attention"]["delta_cider"], 11)
-            self.assertEqual(result["validation_local_attention"]["delta_vs_retrieval_cider"], 7)
+            if mode == "repair":
+                self.assertEqual(result["validation_repair"]["delta_cider"], 11)
+                self.assertNotIn("validation_local_attention", result)
+                config = json.loads((run / "config.json").read_bytes())
+                self.assertEqual(config["repair"]["stages"], 1)
+                self.assertNotIn("--base", config["flags"])
+            else:
+                self.assertEqual(result["validation_local_attention"]["delta_cider"], 11)
+                self.assertEqual(result["validation_local_attention"]["delta_vs_retrieval_cider"], 7)
             self.assertEqual(len(result["test"]["1"]["scores_x100"]), 8)
             self.assertEqual(result["test"]["1"]["delta_vs_consensus"]["CIDEr"], -14.1037)
             self.assertTrue((run/"eval/epoch-001/flickr30k/benchmark.json").exists())

@@ -96,6 +96,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--released-test", action="store_true", help="Evaluate consensus-01 with IFCap retrieval")
     mode.add_argument("--consensus", action="store_true", help="Train with local F_IDF attention")
+    mode.add_argument("--repair", action="store_true", help="Recover query from masked retrieval evidence")
     mode.add_argument("--semantic", action="store_true", help="Train shared semantic adapter")
     mode.add_argument("--binding", action="store_true", help="Train semantic binding memory")
     mode.add_argument("--srr", action="store_true", help="Selective retrieval reliance")
@@ -111,6 +112,8 @@ def main():
         command.append("--released-test")
     if args.consensus:
         command.append("--consensus")
+    if args.repair:
+        command.append("--repair")
     if args.semantic:
         command.append("--semantic")
     if args.binding:

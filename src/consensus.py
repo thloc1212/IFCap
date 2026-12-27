@@ -22,7 +22,7 @@ def unit(x):
     return F.normalize(x.float(), dim=-1)
 
 
-def build_index(records):
+def build_index(records, *, readout=True):
     """Text-only. Each row votes once per word, but token order is preserved for attention."""
     texts = [s for _, s, _ in records]
     features = torch.stack([t for _, _, t in records])
@@ -44,6 +44,10 @@ def build_index(records):
     words = table(seq)
     sets = table([sorted(set(row)) for row in seq])
     idf = torch.tensor([0.] + [1 + math.log((len(texts)+1)/(df[w]+1)) for w in vocab])
+    data = dict(texts=texts, nouns=[list(ns) for ns, _, _ in records],
+                features=features, codes=torch.tensor(codes), seq=words, sets=sets, idf=idf)
+    if not readout:
+        return data
 
     # Frozen closed-form ridge readout. Multiple outputs share the same 512x512 solve.
     keep = torch.tensor([False] + [10 <= df[w] <= .1*len(texts) for w in vocab])
@@ -60,25 +64,24 @@ def build_index(records):
     if not torch.isfinite(linear).all():
         raise ValueError("Invalid text readout")
     linear = F.pad(linear, (1, 0))
-    return dict(texts=texts, nouns=[list(ns) for ns, _, _ in records],
-                features=features, codes=torch.tensor(codes), seq=words, sets=sets,
-                idf=idf, lookup=lookup, linear=linear)
+    return dict(data, lookup=lookup, linear=linear)
 
 
-def load_index(cache):
+def load_index(cache, *, readout=True):
     """Local, regenerable cache. Never bundled with a model or published as a checkpoint."""
     with TRAIN.open("rb") as f:
         sha = hashlib.file_digest(f, "sha256").hexdigest()
     cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True)
-    path = cache / ("consensus-v1-" + sha + ".pt")
+    prefix = "consensus-v1-" if readout else "words-v1-"
+    path = cache / (prefix + sha + ".pt")
     if not path.is_file():
-        print("Building F_IDF index and train-only word readout on CPU...", flush=True)
+        print("Building train-only F_IDF index on CPU...", flush=True)
         with TRAIN.open("rb") as f:
             records = pickle.load(f)
         if len(records) != 145000:
             raise ValueError("Expected 145000 train captions")
-        data = build_index(records)
+        data = build_index(records, readout=readout)
         data["sha"] = sha
         tmp = path.with_suffix(f".{os.getpid()}.part")
         torch.save(data, tmp)
@@ -119,8 +122,11 @@ class CaptionBank:
         self.texts = data["texts"]
         self.nouns = data["nouns"]
         self.sha = data["sha"]
-        for name in ("features", "codes", "seq", "sets", "idf", "lookup", "linear"):
+        for name in ("features", "codes", "seq", "sets", "idf"):
             setattr(self, name, data[name].to(device))
+        if "linear" in data:
+            self.lookup = data["lookup"].to(device)
+            self.linear = data["linear"].to(device)
         self.normal = unit(self.features)
         self.empty = self.seq[:, 0].eq(0)
         self.lengths = self.seq.ne(0).sum(1)
