@@ -115,7 +115,7 @@ class ConsensusTests(unittest.TestCase):
     def check_run(self, mode):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            run = root / "flickr30k" / (mode+"-01")
+            run = root / "flickr30k" / ("repair-02" if mode == "repair" else "consensus-01")
             self.enterContext(patch.multiple(molab, RUNS=root, DATA=root, HOME=root, LOCAL=True))
             self.enterContext(patch.object(assets, "LOCAL", True))
             self.enterContext(patch.object(molab, "prepare"))
@@ -135,7 +135,8 @@ class ConsensusTests(unittest.TestCase):
                 off = "--no_evidence" in flags
                 calls.append((split, off))
                 if split == "train":
-                    self.assertEqual(flags[flags.index("--bs")+1], "256")
+                    self.assertEqual(flags[flags.index("--bs")+1], "384" if mode == "repair" else "256")
+                    self.assertEqual(flags[flags.index("--warmup_steps")+1], "694" if mode == "repair" else "1041")
                     if "--smoke" in flags:
                         return
                     e = 1 + int("--resume_state" in flags)
@@ -148,6 +149,7 @@ class ConsensusTests(unittest.TestCase):
                     if e == 1:
                         raise RuntimeError("interrupted")
                     return
+                self.assertEqual(flags[flags.index("--bs")+1], "64")
                 if split == "test" or off:
                     chosen = Path(flags[flags.index("--checkpoint")+1])
                     self.assertEqual(chosen, run / "best.pt")

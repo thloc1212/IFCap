@@ -52,7 +52,7 @@ if [[ $cmd == setup || $cmd == auto ]]; then
     fi
 elif [[ "$cmd" == help || "$cmd" == -h || "$cmd" == --help ]]; then
     echo "Background run + tail: bash tools/molab.sh all flickr30k repro-03"
-    echo "Input reconstruction: bash tools/molab.sh all flickr30k repair-01 --repair"
+    echo "Input reconstruction: bash tools/molab.sh all flickr30k repair-02 --repair"
     echo "Local F_IDF attention: bash tools/molab.sh all flickr30k consensus-01 --consensus"
     echo "F_IDF semantic adapter: bash tools/molab.sh all flickr30k semantic-02 --semantic"
     echo "Semantic binding: bash tools/molab.sh all flickr30k binding-01 --binding"

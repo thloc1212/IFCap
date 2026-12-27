@@ -1,6 +1,6 @@
 # Khôi phục vector đầu vào trước IFCap trên Flickr30k
 
-Thí nghiệm `repair-01` huấn luyện một lần từ GPT-2 Base pretrained, mapping mới và module khôi phục mới. Mô hình không tải trọng số của `repro-02` hay `consensus-01`. Toàn bộ phần học thêm chỉ dùng caption train. Các đặc trưng CLIP ViT-B/32 đã được trích sẵn. Module dùng thông tin cục bộ trong câu, chưa có đặc trưng từng vùng ảnh.
+Thí nghiệm `repair-02` huấn luyện một lần từ GPT-2 Base pretrained, mapping mới và module khôi phục mới. Mô hình không tải trọng số của `repro-02` hay `consensus-01`. Toàn bộ phần học thêm chỉ dùng caption train. Các đặc trưng CLIP ViT-B/32 đã được trích sẵn. Module dùng thông tin cục bộ trong câu, chưa có đặc trưng từng vùng ảnh.
 
 ## Mục tiêu và luồng dữ liệu
 
@@ -16,9 +16,10 @@ Hàm mất mát là `CE + 0.10 × recover + 0.05 × verify`. CE dự đoán toke
 
 | Cấu hình | Giá trị |
 |---|---|
-| Số epoch, batch, seed | 20, 256, 30 |
+| Số epoch, batch, seed | 20, 384, 30 |
+| Bước train | 377 batch đầy đủ mỗi epoch, 7.540 bước tổng cộng |
 | Optimizer | AdamW, LR GPT-2 và mapping 2e-5, LR module 1e-4 |
-| Lịch học | Warmup 1.041 bước rồi giảm tuyến tính |
+| Lịch học | Warmup 694 bước rồi giảm tuyến tính |
 | Precision | BF16 trên GPU hỗ trợ |
 | Validation | 1.014 ảnh, B/32 online, 6 metric nhanh mỗi epoch |
 | Chọn best | CIDEr validation cao nhất, ưu tiên epoch sớm hơn khi hòa |
@@ -30,8 +31,10 @@ Sau khi chốt best, launcher chấm thêm một lượt validation với nhánh
 
 ## Chạy và theo dõi
 
-Từ checkout đã ghim đúng commit, sau khi tải env lên Molab, chạy `bash tools/molab.sh all flickr30k repair-01 --repair`. Xem [hướng dẫn launcher](MOLAB.md). Job chạy nền và terminal tự tail. Ctrl+C chỉ tắt trình xem. Dùng lại lệnh cùng SHA và run ID để nối log hoặc resume. Chỉ xem log trong session hiện tại bằng `bash tools/molab.sh tail flickr30k repair-01`.
+Run mới dùng batch train 384. Validation và test vẫn dùng batch 64. Nếu cần tiếp tục `repair-01` với batch 256, giữ commit `6538ff206af811867bc8d5afe0c8171695ac6a2d` cùng ID cũ. Tránh chạy hai job cùng lúc trên một GPU.
+
+Từ checkout đã ghim đúng commit, sau khi tải env lên Molab, chạy `bash tools/molab.sh all flickr30k repair-02 --repair`. Xem [hướng dẫn launcher](MOLAB.md). Job chạy nền và terminal tự tail. Ctrl+C chỉ tắt trình xem. Dùng lại lệnh cùng SHA và run ID để nối log hoặc resume. Chỉ xem log trong session hiện tại bằng `bash tools/molab.sh tail flickr30k repair-02`.
 
 - Trong log, `recover` và `verify` là hai loss phụ. `gate` là hệ số cập nhật trung bình. `mean_query_cosine` theo dõi mức thay đổi hướng query trên validation.
-- Drive lưu kết quả tại `KLTNRUNS/ifcap/runs/flickr30k/repair-01/`, gồm `best.json`, `best.pt`, trạng thái resume gần nhất, `comparison.json` và kết quả test trong `eval/epoch-NNN/flickr30k/`.
+- Drive lưu kết quả tại `KLTNRUNS/ifcap/runs/flickr30k/repair-02/`, gồm `best.json`, `best.pt`, trạng thái resume gần nhất, `comparison.json` và kết quả test trong `eval/epoch-NNN/flickr30k/`.
 - Xem [bảng đối chiếu](benchmarks/README.md) và các tệp `metrics.json`, `benchmark.csv`, `benchmark.json` trong thư mục test.

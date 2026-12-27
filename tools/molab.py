@@ -15,9 +15,17 @@ import flickr_val
 
 EPOCHS = {"coco": 5, "flickr30k": 20}
 BATCH_SIZE = {"coco": 80, "flickr30k": 256}
-# Keep the original warmup proportion with the new Flickr30k schedule.
-WARMUP = {"coco": 5000, "flickr30k": round(5000 * (145000 // BATCH_SIZE["flickr30k"])
-                                        * EPOCHS["flickr30k"] / ((145000 // 80) * 30))}
+REPAIR_BATCH_SIZE = 384
+
+
+def flickr_warmup(batch_size):
+    """Preserve the original warmup fraction using full batches only."""
+    steps = (145000 // batch_size) * EPOCHS["flickr30k"]
+    return round(5000 * steps / ((145000 // 80) * 30))
+
+
+WARMUP = {"coco": 5000, "flickr30k": flickr_warmup(BATCH_SIZE["flickr30k"])}
+REPAIR_WARMUP = flickr_warmup(REPAIR_BATCH_SIZE)
 DEVICE = os.environ.get("IFCAP_DEVICE", "cuda:0")
 RUNS = HOME / "runs"
 CPUL_BASE = {"run": "repro-02", "epoch": 17,
@@ -49,10 +57,10 @@ def is_repair(run):
     return path.is_file() and "repair" in json.loads(path.read_bytes())
 
 
-def memory_flags(split="train", checkpoint=None, out=None):
+def memory_flags(split="train", checkpoint=None, out=None, *, train_batch=BATCH_SIZE["flickr30k"]):
     flags = ["--device", DEVICE, "--language_model", str(MODELS / "gpt2"), "--split", split]
     if split == "train":
-        return flags + ["--bs", str(BATCH_SIZE["flickr30k"]), "--epochs", str(EPOCHS["flickr30k"]),
+        return flags + ["--bs", str(train_batch), "--epochs", str(EPOCHS["flickr30k"]),
                         "--lr", "2e-5"]
     return flags + ["--checkpoint", str(checkpoint), "--out_dir", str(out), "--bs", "64"]
 
@@ -304,9 +312,9 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
     config = {"sha": revision(), "dataset": ds, "assets": "images/v1.0", "retention": RETENTION}
     extra = ["--out_dir", str(run)]
     if repair:
-        flags = memory_flags() + ["--repair", "--warmup_steps", str(WARMUP[ds])]
+        flags = memory_flags(train_batch=REPAIR_BATCH_SIZE) + ["--repair", "--warmup_steps", str(REPAIR_WARMUP)]
         script = "consensus_run.py"
-        schedule = f"warmup={WARMUP[ds]} steps, linear"
+        schedule = f"warmup={REPAIR_WARMUP} steps, linear"
         config["repair"] = dict(stages=1, seed=30, gpt="pretrained", mapping="random",
                                 variance=.016, base_k=5, hard_k=7, hard_threshold=3,
                                 train_mask=.4, neighbors=64, local_captions=12,
@@ -416,7 +424,7 @@ def train(ds, run, resume, cpul=False, joint=False, srr=False, binding=False, se
     print("Training log:", log, flush=True)
     last = f"epoch-{epochs:03d}"
     if last not in verified_epochs(names):
-        print(f"Checking one batch on {DEVICE}: batch={BATCH_SIZE[ds]}, "
+        print(f"Checking one batch on {DEVICE}: batch={flags[flags.index('--bs')+1]}, "
               f"epochs={epochs}, {schedule}", flush=True)
         with log.open("a", encoding="utf-8") as output:
             if semantic:
